@@ -16,6 +16,8 @@ from . import rules as rulemod
 from . import socks5
 
 MAX_HEAD = 64 * 1024
+# 「最近请求」页返回给界面的条数上限（deque 本身留 200 条缓冲，够覆盖这个上限）。
+LOG_LIMIT = 120
 
 # 自检请求标记：主页「检测网关出网」用它强制走上游，跳过规则判定。
 # 只在明文 HTTP 代理路径上生效，且只认本机来源（见 _force_proxy_requested）。
@@ -360,5 +362,5 @@ class Gateway:
             "listen": self.listen,
             "uptime": int(_now() - self.started_at) if self.started_at and self.running else 0,
             "stats": dict(self.stats),
-            "log": list(self.log)[:60],
+            "log": list(self.log)[:LOG_LIMIT],
         }
