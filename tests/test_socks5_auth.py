@@ -148,3 +148,49 @@ def test_auth_configured_but_upstream_allows_anonymous():
         finally:
             await m.close()
     asyncio.run(scenario())
+
+
+def test_strict_upstream_rejects_pipelined_greeting():
+    """真实上游按固定长度读取问候、丢掉多余字节，提前发 CONNECT 会被断开。
+
+    本机在用的 SOCKS5 客户端就是这个行为（表现为「代理提前断开连接」），
+    这里用「问候之后还有字节就关闭」的假上游把这条兼容性钉住。
+    """
+    async def scenario():
+        async def handle(reader, writer):
+            try:
+                _ver, n = await reader.readexactly(2)
+                await reader.readexactly(n)
+                await asyncio.sleep(0.05)      # 留出「被提前发送」的时间
+                if reader._buffer:             # 问候之后还有字节 = 客户端把两段合并发了
+                    writer.close()
+                    return
+                writer.write(b"\x05\x00")
+                await writer.drain()
+                _v, _c, _r, atyp = await reader.readexactly(4)
+                if atyp != 3:
+                    writer.close()
+                    return
+                ln = (await reader.readexactly(1))[0]
+                await reader.readexactly(ln)
+                await reader.readexactly(2)
+                writer.write(b"\x05\x00\x00\x01" + b"\x00" * 6)
+                await writer.drain()
+                writer.write(b"OK")
+                await writer.drain()
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+            finally:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+        srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            assert await _connect(port) == b"OK"
+        finally:
+            srv.close()
+    asyncio.run(scenario())
