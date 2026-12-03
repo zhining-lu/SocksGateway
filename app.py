@@ -370,6 +370,19 @@ class Api:
                 resp.read(2048)
             return {"ok": True, "message": f"经网关走上游访问成功（{resp.status}），{int((time.time() - t0) * 1000)} ms"}
         except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "replace").strip()
+            except Exception:  # noqa: BLE001
+                pass
+            # 网关自己生成的 502（带 "Socks Gateway:" 前缀）说明链路没打通：
+            # 之前一律当成「网关可达」报成功，界面上就出现了绿色的「成功（HTTP 502）」。
+            if e.code == 502 and body.startswith("Socks Gateway:"):
+                reason = body.split(":", 1)[1].strip() or "未知原因"
+                return {"ok": False,
+                        "message": f"经网关走上游访问失败：{reason}"
+                                   f"（{int((time.time() - t0) * 1000)} ms）"}
+            # 其他状态码是目标站真的回了响应，链路是通的
             return {"ok": True, "message": f"经网关访问成功（HTTP {e.code}）"}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "message": f"经网关访问失败：{e}"}
