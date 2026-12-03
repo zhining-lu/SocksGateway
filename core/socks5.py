@@ -54,30 +54,45 @@ async def connect(host: str, port: int,
 
     try:
         use_auth = bool(username)
-        # 同时声明 no-auth 与 username/password，让代理选择
-        methods = b"\x00\x02" if use_auth else b"\x00"
-        writer.write(b"\x05" + bytes([len(methods)]) + methods)
-        await writer.drain()
-
-        ver, method = await asyncio.wait_for(reader.readexactly(2), timeout)
-        if ver != 0x05:
-            raise SocksError("代理返回的协议版本不是 SOCKS5")
-        if method == 0xFF:
-            raise SocksError("代理不接受任何认证方式")
-        if method == 0x02:
-            if not use_auth:
-                raise SocksError("代理要求用户名/密码认证")
-            u = username.encode("utf-8")
-            p = password.encode("utf-8")
-            writer.write(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
-            await writer.drain()
-            _ver, status = await asyncio.wait_for(reader.readexactly(2), timeout)
-            if status != 0x00:
-                raise SocksError("用户名或密码错误")
-
         atyp, addr = _encode_addr(host, remote_dns)
-        writer.write(b"\x05\x01\x00" + bytes([atyp]) + addr + struct.pack(">H", port))
-        await writer.drain()
+        connect_req = b"\x05\x01\x00" + bytes([atyp]) + addr + struct.pack(">H", port)
+        if use_auth:
+            # 提供多种认证方式时无法乐观发送：先等代理选定方式，再发 CONNECT 请求
+            # 注意这里是 NMETHODS=2，方法表为 {0x00 no-auth, 0x02 用户名密码}；
+            # 写成 0x01 会让服务端只看到 no-auth，且多出的 0x02 会被当成请求首个字节。
+            writer.write(b"\x05\x02\x00\x02")
+            await writer.drain()
+            ver, method = await asyncio.wait_for(reader.readexactly(2), timeout)
+            if ver != 0x05:
+                raise SocksError("代理返回的协议版本不是 SOCKS5")
+            if method == 0xFF:
+                raise SocksError("代理不接受任何认证方式")
+            if method == 0x02:
+                u = username.encode("utf-8")
+                p = password.encode("utf-8")
+                writer.write(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+                await writer.drain()
+                _ver, status = await asyncio.wait_for(reader.readexactly(2), timeout)
+                if status != 0x00:
+                    raise SocksError("用户名或密码错误")
+            elif method != 0x00:
+                raise SocksError("代理选择了未支持的认证方式")
+            writer.write(connect_req)
+            await writer.drain()
+        else:
+            # 乐观握手：只提供 no-auth 一种方式，RFC 1928 下服务端必选它，
+            # 问候与 CONNECT 请求可以一并发出，省掉一个往返
+            # （本地回环收益很小，跨网远端上游每次建连省一个完整 RTT）
+            writer.write(b"\x05\x01\x00" + connect_req)
+            await writer.drain()
+            ver, method = await asyncio.wait_for(reader.readexactly(2), timeout)
+            if ver != 0x05:
+                raise SocksError("代理返回的协议版本不是 SOCKS5")
+            if method == 0xFF:
+                # 只提供了 no-auth 却收到 0xFF：是「需要认证」，不是「认证方式都不支持」
+                raise SocksError("上游要求认证，请在上游设置里填写用户名和密码")
+            if method != 0x00:
+                raise SocksError("代理选择了未支持的认证方式")
 
         head = await asyncio.wait_for(reader.readexactly(4), timeout)
         if head[0] != 0x05:
