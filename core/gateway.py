@@ -30,18 +30,29 @@ CHUNK = 128 * 1024
 # ---- 时延相关参数（数值来自本机实测，见 README/提交说明） ----
 # 明文 HTTP 的上游连接复用：GET/HEAD 且响应能定界时才回收连接。
 # 单次 TCP 建连在本机是 0.34 ms 的阻塞系统调用，60 并发下等于每请求多付一次。
-POOL_TTL = 20.0            # 空闲连接最长保留时间，超过即丢弃（源站通常 5~60s 回收）
+# 保留时间取得比源站自己的空闲上限更长：误关一条健康连接要重付一次建连，
+# 而取到一条已死的连接只是重试一次，代价不对等，所以宁长勿短。
+# 源站若声明了 `Keep-Alive: timeout=N`，以它为准（见 _pool_ttl_from_headers）。
+POOL_TTL = 60.0            # 空闲连接最长保留时间（源站常见 5~75s）
 POOL_MAX_IDLE = 96         # 全部空闲连接上限
 POOL_MAX_PER_KEY = 24      # 单 (路由, 主机, 端口) 空闲连接上限
+POOL_SWEEP_INTERVAL = 15.0 # 后台清扫周期：把过期的空闲连接真正关掉，而不是等下次取用
+# 不可重试的方法（POST/PATCH）只肯用「很年轻」的池内连接：万一取到死连接，
+# 没法重发，只能给用户一个 502。POST 通常紧跟着同一条连接上的 GET，年龄是毫秒级。
+FRESH_ONLY_AGE = 5.0
 # DNS 缓存：Windows 解析器热缓存单次仍要约 1.66 ms（线程池跳转 + API 调用），
 # 直连模式下每个请求都要付一次；缓存后同域名 TTL 内为纯内存查表。
 DNS_TTL = 60.0
 DNS_MAX = 1024
 # 源站响应头超时：只约束「发出请求到收到响应头」，响应体按需慢慢传。
 RESP_HEAD_TIMEOUT = 60.0
-# 客户端连接上「下一个请求」的等待时间。HTTP/1.1 允许服务端主动关空闲连接，
-# 但太短会让浏览器白丢连接，太长会占住 socket，30s 是常见取值。
-IDLE_TIMEOUT = 30.0
+# 客户端连接上等待「下一个请求」的静默上限。浏览器把空闲 socket 留在池里可达数分钟，
+# 30s 就关会把本来还能复用的连接丢掉，每次白付一次握手；120s 兼顾驻留成本与复用率。
+IDLE_TIMEOUT = 120.0
+# 客户端空闲连接总数上限：超过就按最久未用的顺序关掉，用容量而不是时间来限制驻留。
+MAX_IDLE_CLIENTS = 512
+# 优雅关闭：先发 FIN 再把对端路上的字节读掉，避免「close 时缓冲有未读数据」触发 RST。
+GRACE_CLOSE_TIMEOUT = 2.0
 # 请求体上传的空闲超时：客户端声明了长度却不再发数据，不能无限等。
 UP_BODY_TIMEOUT = 120.0
 
@@ -204,16 +215,49 @@ def _wants_keepalive(version: str, header_blob: bytes) -> bool:
     return True
 
 
+def _has_buffered(reader) -> bool:
+    """StreamReader 里是否已经有到达但尚未读走的字节。
+
+    用于两个地方：判断客户端是不是在我们到点关闭的同时开始发请求，
+    以及池内空闲连接上是否出现了不该有的数据（源站的 408 之类）。
+    """
+    return bool(getattr(reader, "_buffer", b""))
+
+
 def _liveness_ok(reader, w) -> bool:
     """池里的空闲连接可能已被源站悄悄关掉，取用前先判活。
 
     Proactor 上 transport 始终挂着一个重叠读，对端 FIN 到达会立刻变成 EOF，
     因此 reader.at_eof() 就是可靠的「已经断了」信号，不需要再对 socket 做
     MSG_PEEK（TransportSocket 也不暴露 recv）。
+
+    但只看 EOF 不够：源站可能在空闲连接上先发一个 408（或在关闭前甩出半个响应）
+    再断，那些字节被当成下一个请求的响应就会串响应。所以缓冲非空同样判为不可用。
     """
     if w.is_closing() or reader.at_eof():
         return False
-    return True
+    return not _has_buffered(reader)
+
+
+def _pool_ttl_from_headers(hdrs: dict) -> float:
+    """按源站声明的 `Keep-Alive: timeout=N` 决定这条连接最多留多久。
+
+    nginx 默认不发这个头，Apache 默认发 `timeout=5`，所以「有就信、没有就用上限」。
+    留 1s 余量，避免正好压在源站回收的同一秒上。
+    """
+    value = hdrs.get("keep-alive") or ""
+    for part in value.split(","):
+        name, _, val = part.partition("=")
+        if name.strip().lower() != "timeout":
+            continue
+        try:
+            sec = float(val.strip().strip('"'))
+        except ValueError:
+            return POOL_TTL
+        if sec > 0:
+            return max(1.0, min(POOL_TTL, sec - 1.0))
+        return POOL_TTL
+    return POOL_TTL
 
 
 class Gateway:
@@ -233,9 +277,12 @@ class Gateway:
         self.log: deque = deque(maxlen=200)
         self._tasks: set[asyncio.Task] = set()
         self._writers: set[asyncio.StreamWriter] = set()
-        # 明文 HTTP 的上游空闲连接池：key = (路由, 主机, 端口)
+        # 明文 HTTP 的上游空闲连接池：key = (路由, 主机, 端口)，值按归还时间从旧到新
         self._pool: dict[tuple, list] = {}
         self._pool_size = 0
+        # 正在等下一个请求的客户端连接，按进入空闲的顺序排列（用于容量淘汰）
+        self._idle_clients: dict[asyncio.StreamWriter, None] = {}
+        self._sweeper: asyncio.Task | None = None
         self._dns = _DNS()
 
     # ---------- 生命周期 ----------
@@ -248,10 +295,30 @@ class Gateway:
         self.running = True
         self.started_at = _now()
         self.listen = f"{host}:{port}"
+        self._sweeper = asyncio.create_task(self._sweep_loop())
+
+    async def _sweep_loop(self) -> None:
+        """定期把过期的池内连接关掉。TTL 只在取用时检查会一直占着 fd。"""
+        while True:
+            try:
+                await asyncio.sleep(POOL_SWEEP_INTERVAL)
+                self._pool_sweep()
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                continue
 
     async def stop(self) -> None:
         self.running = False
         server, self.server = self.server, None
+
+        sweeper, self._sweeper = self._sweeper, None
+        if sweeper is not None:
+            sweeper.cancel()
+            try:
+                await asyncio.wait([sweeper], timeout=1.0)
+            except Exception:
+                pass
 
         # 1) 先停止接受新连接
         if server is not None:
@@ -270,6 +337,7 @@ class Gateway:
 
         # 2.5) 池里的空闲上游连接不在 _writers 中，单独关掉，否则端口关了它还挂着
         self._pool_clear()
+        self._idle_clients.clear()
 
         # 3) 取消在途请求
         tasks = [t for t in self._tasks if not t.done()]
@@ -391,7 +459,8 @@ class Gateway:
         entry = None
         try:
             try:
-                req = await self._next_request(reader, self.head_timeout)
+                req = await self._next_request(reader, self.head_timeout,
+                                               self.head_timeout)
             except asyncio.TimeoutError:
                 # 半开连接（只发部分请求头就停住）不能永久占用 task/writer
                 raise socks5.SocksError("请求头接收超时") from None
@@ -436,10 +505,14 @@ class Gateway:
             except Exception:
                 pass
 
-    async def _next_request(self, reader, timeout: float):
+    async def _next_request(self, reader, first_byte_timeout: float,
+                            head_timeout: float):
         """读一个请求头。返回 (method, target, version, header_blob, rest)；
-        EOF 返回 None；格式错误抛 _BadRequest；超时抛 asyncio.TimeoutError。"""
-        head, rest = await asyncio.wait_for(self._read_head(reader), timeout)
+        EOF 返回 None；格式错误抛 _BadRequest；超时抛 asyncio.TimeoutError。
+
+        两个时限分开：第一个字节之前是「连接静默」，之后是「整头必须读完」。
+        """
+        head, rest = await self._read_head(reader, first_byte_timeout, head_timeout)
         if head is None:
             return None
         first, _, header_blob = head.partition(b"\r\n")
@@ -456,22 +529,87 @@ class Gateway:
                                          reader, writer, rest)
             if not keep:
                 return
-            try:
-                req = await self._next_request(reader, self.idle_timeout)
-            except asyncio.TimeoutError:
-                return                     # 空闲超时：正常关掉，不算失败
-            except _BadRequest:
-                try:
-                    await self._fail(writer, 400, "请求格式错误")
-                except Exception:
-                    pass
-                return
+            req = await self._await_next_request(reader, writer)
             if req is None:
-                return                     # 客户端关闭了连接
+                return
             method, target, version, header_blob, rest = req
             if method.upper() == "CONNECT":
                 await self._fail(writer, 400, "不支持在同一条连接上再次 CONNECT")
                 return
+
+    async def _await_next_request(self, reader, writer):
+        """等这条连接上的下一个请求；返回 None 表示该把它关掉了。
+
+        计时器是「静默」语义：只有完全没有字节到达才算空闲。真到点时如果发现
+        客户端刚好开始发（字节已经进了缓冲），不能一关了之——那会把一个已经发
+        出的请求变成 RST/丢请求，所以再给一个整头的时限把它读完。
+        """
+        self._idle_enter(writer)
+        try:
+            try:
+                return await self._next_request(reader, self.idle_timeout,
+                                                self.head_timeout)
+            except asyncio.TimeoutError:
+                if not _has_buffered(reader):
+                    await self._close_idle(reader, writer)
+                    return None
+            except _BadRequest:
+                await self._bad_request(writer)
+                return None
+            # 到点瞬间刚好收到半截请求：按「已经开始发」重新计时
+            try:
+                return await self._next_request(reader, self.head_timeout,
+                                                self.head_timeout)
+            except asyncio.TimeoutError:
+                await self._close_idle(reader, writer)
+                return None
+            except _BadRequest:
+                await self._bad_request(writer)
+                return None
+        finally:
+            self._idle_leave(writer)
+
+    async def _bad_request(self, writer) -> None:
+        try:
+            await self._fail(writer, 400, "请求格式错误")
+        except Exception:
+            pass
+
+    async def _close_idle(self, reader, writer) -> None:
+        """空闲超时后的关闭：先发 FIN 再把路上的字节读掉，避免 RST。
+
+        直接 close() 时若接收缓冲里还有未读字节，内核发的是 RST，客户端看到
+        ECONNRESET；先 write_eof 再排空则是干净的 FIN，浏览器按超时重试即可。
+        """
+        try:
+            if writer.can_write_eof():
+                writer.write_eof()
+                await writer.drain()
+        except Exception:
+            pass
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + GRACE_CLOSE_TIMEOUT
+        try:
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                if not await asyncio.wait_for(reader.read(65536), remaining):
+                    break
+        except (asyncio.TimeoutError, OSError, ValueError):
+            pass
+        _close_quietly(writer)
+
+    def _idle_enter(self, writer) -> None:
+        """登记为「空闲」；总数超限时按最久未用的顺序关掉旧的（容量淘汰）。"""
+        self._idle_clients[writer] = None
+        while len(self._idle_clients) > MAX_IDLE_CLIENTS:
+            oldest = next(iter(self._idle_clients))
+            self._idle_clients.pop(oldest, None)
+            _close_quietly(oldest)      # 那条连接上的协程读到 EOF 会自行退出
+
+    def _idle_leave(self, writer) -> None:
+        self._idle_clients.pop(writer, None)
 
     async def _handle_connect(self, target: str, reader, writer, rest: bytes):
         host, _, port_s = target.rpartition(":")
@@ -555,8 +693,10 @@ class Gateway:
 
         up_r = up_w = None
         head = b""
+        # 不可重试的方法只肯用「很年轻」的连接：取到死连接没法重发，只能给用户 502
+        max_age = None if up_method in IDEMPOTENT else FRESH_ONLY_AGE
         for attempt in (0, 1):
-            conn = self._pool_take(key) if attempt == 0 else None
+            conn = self._pool_take(key, max_age) if attempt == 0 else None
             reused = conn is not None
             if conn is None:
                 conn = await self._dial(host, port, action)
@@ -624,7 +764,8 @@ class Gateway:
             # HTTP/1.0 源站默认不回 keep-alive，只有显式声明才能复用
             keep = "keep-alive" in (hdrs.get("connection") or "").lower()
             if keep or not head.startswith(b"HTTP/1.0"):
-                self._pool_put(key, up_r, up_w)
+                # 源站若声明了 Keep-Alive: timeout=N，就按它的时限保留，别凭猜测去关
+                self._pool_put(key, up_r, up_w, _pool_ttl_from_headers(hdrs))
             else:
                 _close_quietly(up_w)
         else:
@@ -633,36 +774,83 @@ class Gateway:
         entry["ms"] = int((_now() - entry["t0"]) * 1000)
         return client_keep and body_complete
 
-    # ---------- 上游连接池（仅明文 GET/HEAD） ----------
-    def _pool_take(self, key: tuple):
+    # ---------- 上游连接池（明文、请求体可定界的请求） ----------
+    def _pool_take(self, key: tuple, max_age: float | None = None):
+        """取一条空闲连接。取用即弹出：同一条不会被两个请求同时用。
+
+        max_age 给不可重试的方法（POST/PATCH）用：只肯拿足够年轻的连接，
+        太旧就不取（留在池里给后面的幂等请求），因为取到死连接没法重发。
+        """
         stack = self._pool.get(key)
         now = time.monotonic()
+        if stack and max_age is not None and now - stack[-1][2] > max_age:
+            return None
         while stack:
-            reader, w, ts = stack.pop()
-            self._pool_size -= 1
-            if now - ts <= POOL_TTL and _liveness_ok(reader, w):
+            reader, w, ts, ttl = stack.pop()
+            self._pool_size = max(0, self._pool_size - 1)
+            if now - ts <= ttl and _liveness_ok(reader, w):
                 if not stack:
                     self._pool.pop(key, None)
                 return reader, w
-            _close_quietly(w)   # 空闲太久、已被关掉、或对端已断开，丢弃
-        if stack is not None:
-            self._pool.pop(key, None)
+            _close_quietly(w)   # 空闲超期、已被关掉、或有残留数据，丢弃
+        self._pool.pop(key, None)
         return None
 
-    def _pool_put(self, key: tuple, reader, w) -> None:
-        if self._pool_size >= POOL_MAX_IDLE:
-            _close_quietly(w)
-            return
+    def _pool_put(self, key: tuple, reader, w, ttl: float | None = None) -> None:
+        """归还一条空闲连接。
+
+        容量满时淘汰池里最旧的一条，而不是把刚归还的这条扔掉——后者把最新、最可能
+        还有效的连接丢掉，留下最旧的，正好和该做的相反。
+        """
+        ttl = POOL_TTL if ttl is None else ttl
+        while self._pool_size >= POOL_MAX_IDLE and self._evict_oldest():
+            pass
         stack = self._pool.setdefault(key, [])
-        if len(stack) >= POOL_MAX_PER_KEY:
-            _close_quietly(w)
-            return
-        stack.append((reader, w, time.monotonic()))
+        while len(stack) >= POOL_MAX_PER_KEY:
+            _close_quietly(stack.pop(0)[1])          # pop(0) = 最旧
+            self._pool_size = max(0, self._pool_size - 1)
+        stack.append((reader, w, time.monotonic(), ttl))
         self._pool_size += 1
+
+    def _evict_oldest(self) -> bool:
+        """丢掉全局最旧的一条空闲连接，返回是否有东西可丢。"""
+        oldest_key = None
+        oldest_ts = 0.0
+        for k, stack in self._pool.items():
+            if stack and (oldest_key is None or stack[0][2] < oldest_ts):
+                oldest_key, oldest_ts = k, stack[0][2]
+        if oldest_key is None:
+            return False
+        stack = self._pool[oldest_key]
+        _close_quietly(stack.pop(0)[1])
+        self._pool_size = max(0, self._pool_size - 1)
+        if not stack:
+            self._pool.pop(oldest_key, None)
+        return True
+
+    def _pool_sweep(self) -> None:
+        """关掉过期或已失效的空闲连接。没有这个，TTL 只在下次取用时才生效。"""
+        now = time.monotonic()
+        for key in list(self._pool):
+            stack = self._pool.get(key)
+            if not stack:
+                self._pool.pop(key, None)
+                continue
+            alive = []
+            for reader, w, ts, ttl in stack:
+                if now - ts > ttl or not _liveness_ok(reader, w):
+                    _close_quietly(w)
+                    self._pool_size = max(0, self._pool_size - 1)
+                else:
+                    alive.append((reader, w, ts, ttl))
+            if alive:
+                self._pool[key] = alive
+            else:
+                self._pool.pop(key, None)
 
     def _pool_clear(self) -> None:
         for stack in self._pool.values():
-            for _r, w, _ts in stack:
+            for _r, w, _ts, _ttl in stack:
                 _close_quietly(w)
         self._pool.clear()
         self._pool_size = 0
@@ -852,12 +1040,24 @@ class Gateway:
         return entry
 
     @staticmethod
-    async def _read_head(reader):
+    async def _read_head(reader, first_byte_timeout: float, head_timeout: float):
+        """读到 `\r\n\r\n` 为止。
+
+        第一个字节到达之前按 first_byte_timeout 计，到达之后换成 head_timeout
+        （整头时限），这样一个慢但在正常发送的客户端不会被当成空闲连接掐掉。
+        """
+        loop = asyncio.get_running_loop()
         buf = b""
+        deadline = loop.time() + first_byte_timeout
         while b"\r\n\r\n" not in buf:
-            chunk = await reader.read(8192)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            chunk = await asyncio.wait_for(reader.read(8192), remaining)
             if not chunk:
                 return None, b""
+            if not buf:
+                deadline = loop.time() + head_timeout   # 首字节到达，切计时器
             buf += chunk
             if len(buf) > MAX_HEAD:
                 raise OSError("请求头过大")
