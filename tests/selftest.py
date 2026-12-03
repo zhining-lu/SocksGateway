@@ -15,6 +15,13 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Windows 管道/控制台默认 GBK，✓/✗ 无法编码会直接崩掉脚本：强制 UTF-8 输出
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from core import config as cfgmod  # noqa: E402
 from core import gateway as gwmod  # noqa: E402
 

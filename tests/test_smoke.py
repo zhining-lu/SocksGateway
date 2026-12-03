@@ -9,7 +9,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def test_gateway_selftest_passes():
     proc = subprocess.run(
         [sys.executable, os.path.join(ROOT, "tests", "selftest.py")],
-        cwd=ROOT, capture_output=True, text=True, timeout=180,
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=180,
     )
     output = (proc.stdout or "") + (proc.stderr or "")
     assert proc.returncode == 0, output
