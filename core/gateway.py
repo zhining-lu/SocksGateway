@@ -39,6 +39,11 @@ DNS_TTL = 60.0
 DNS_MAX = 1024
 # 源站响应头超时：只约束「发出请求到收到响应头」，响应体按需慢慢传。
 RESP_HEAD_TIMEOUT = 60.0
+# 客户端连接上「下一个请求」的等待时间。HTTP/1.1 允许服务端主动关空闲连接，
+# 但太短会让浏览器白丢连接，太长会占住 socket，30s 是常见取值。
+IDLE_TIMEOUT = 30.0
+# 请求体上传的空闲超时：客户端声明了长度却不再发数据，不能无限等。
+UP_BODY_TIMEOUT = 120.0
 
 
 def _now() -> float:
@@ -50,6 +55,10 @@ def _close_quietly(w) -> None:
         w.close()
     except Exception:
         pass
+
+
+class _BadRequest(Exception):
+    """请求行不是「方法 目标 版本」三段式。"""
 
 
 def _is_numeric_host(host: str) -> bool:
@@ -134,11 +143,11 @@ def _status_of(head: bytes) -> int:
         return 0
 
 
-def _client_head(head: bytes) -> bytes:
-    """改写响应头给客户端：去掉连接管理相关头，统一声明 close。
+def _client_head(head: bytes, keep_alive: bool) -> bytes:
+    """改写响应头给客户端：连接管理只由「客户端这一跳」决定。
 
-    网关处理完一个请求就关闭客户端连接（与改造前一致），但上游现在是 keep-alive，
-    源站会回 `Connection: keep-alive`；不改写的话客户端会尝试复用一条随后就关的连接。
+    源站回的是它自己那一跳的意愿（通常是 keep-alive），不能直接透传给客户端；
+    这里去掉逐跳头，按网关对客户端连接的判定写入 keep-alive 或 close。
     """
     lines = head.split(b"\r\n")
     out = [lines[0]]
@@ -149,13 +158,62 @@ def _client_head(head: bytes) -> bytes:
         if name in (b"connection", b"keep-alive", b"proxy-connection"):
             continue
         out.append(line)
-    out.append(b"Connection: close")
+    out.append(b"Connection: keep-alive" if keep_alive else b"Connection: close")
     return b"\r\n".join(out) + b"\r\n\r\n"
 
 
-def _req_has_body(head: str) -> bool:
-    low = head.lower()
-    return "content-length:" in low or "transfer-encoding:" in low
+# 幂等方法：池里拿到死连接时重发一次没有副作用
+IDEMPOTENT = {"GET", "HEAD", "OPTIONS", "DELETE", "PUT"}
+
+
+def _request_plan(head_txt: str, rest: bytes):
+    """请求体能否定界。返回 ("none",) 或 ("len", n)；None 表示这条请求不可复用。
+
+    chunked 请求体要跟踪分块边界才能知道下一个请求从哪开始，收益小、风险大，
+    这类请求回退到「一请求一连接」的旧路径。
+    """
+    low = head_txt.lower()
+    if "transfer-encoding:" in low:
+        return None
+    cl = None
+    for line in head_txt.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            try:
+                cl = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                return None
+    if cl is None:
+        # 没有长度声明：只有头后确实没有字节才算「无请求体」
+        return ("none",) if not rest else None
+    if cl < 0 or len(rest) > cl:
+        return None          # 长度非法，或头后跟了超出请求体的字节（流水线）
+    return ("len", cl)
+
+
+def _wants_keepalive(version: str, header_blob: bytes) -> bool:
+    """客户端这一跳是否希望保持连接。Connection 是逐跳头，只看客户端自己的声明。"""
+    tokens = set()
+    for line in header_blob.decode("latin-1", "replace").split("\r\n"):
+        name, _, value = line.partition(":")
+        if name.strip().lower() in ("connection", "proxy-connection"):
+            tokens.update(t.strip().lower() for t in value.split(",") if t.strip())
+    if "close" in tokens:
+        return False
+    if version.upper().startswith("HTTP/1.0"):
+        return "keep-alive" in tokens
+    return True
+
+
+def _liveness_ok(reader, w) -> bool:
+    """池里的空闲连接可能已被源站悄悄关掉，取用前先判活。
+
+    Proactor 上 transport 始终挂着一个重叠读，对端 FIN 到达会立刻变成 EOF，
+    因此 reader.at_eof() 就是可靠的「已经断了」信号，不需要再对 socket 做
+    MSG_PEEK（TransportSocket 也不暴露 recv）。
+    """
+    if w.is_closing() or reader.at_eof():
+        return False
+    return True
 
 
 class Gateway:
@@ -169,6 +227,8 @@ class Gateway:
         # 没有超时的话 _read_head 会永久挂在 read()，对应 task 与 writer 一直被持有。
         # 做成可配置仅为测试方便，生产默认 15s，覆盖正常客户端的建连+发头时间。
         self.head_timeout = float(cfg.get("head_timeout", 15.0))
+        # 同一客户端连接上，等待下一个请求的空闲上限（含半截头）
+        self.idle_timeout = float(cfg.get("idle_timeout", IDLE_TIMEOUT))
         self.stats = {"up": 0, "down": 0, "active": 0, "total": 0, "failed": 0}
         self.log: deque = deque(maxlen=200)
         self._tasks: set[asyncio.Task] = set()
@@ -330,27 +390,28 @@ class Gateway:
         self._writers.add(writer)
         entry = None
         try:
-            # 半开连接（只发部分请求头就停住）不能永久占用 task/writer；
-            # 超时交给下面的 TimeoutError 分支统一记失败并回 502、关闭连接。
             try:
-                head, rest = await asyncio.wait_for(
-                    self._read_head(reader), self.head_timeout)
+                req = await self._next_request(reader, self.head_timeout)
             except asyncio.TimeoutError:
+                # 半开连接（只发部分请求头就停住）不能永久占用 task/writer
                 raise socks5.SocksError("请求头接收超时") from None
-            if head is None:
-                return
-            first, _, header_blob = head.partition(b"\r\n")
-            try:
-                method, target, version = first.decode("latin-1").split(" ", 2)
-            except ValueError:
+            except _BadRequest:
                 await self._fail(writer, 400, "请求格式错误")
                 return
+            if req is None:
+                return
+            method, target, version, header_blob, rest = req
 
             if method.upper() == "CONNECT":
-                entry = await self._handle_connect(target, reader, writer, rest)
+                entry = None
+                try:
+                    entry = await self._handle_connect(target, reader, writer, rest)
+                finally:
+                    self.stats["active"] = max(0, self.stats["active"] - 1)
             else:
-                entry = await self._handle_plain(method, target, version, header_blob,
-                                                 reader, writer, rest)
+                # 明文请求可能继续在这条连接上服务后续请求，active 由每个请求自己结算
+                await self._serve_plain(reader, writer, method, target, version,
+                                        header_blob, rest)
         except (socks5.SocksError, OSError, asyncio.TimeoutError) as e:
             msg = getattr(e, "strerror", None) or str(e) or e.__class__.__name__
             self.stats["failed"] += 1
@@ -369,12 +430,48 @@ class Gateway:
                 entry["status"] = "失败"
                 entry["error"] = f"{e.__class__.__name__}: {e}"
         finally:
-            self.stats["active"] = max(0, self.stats["active"] - 1)
             self._writers.discard(writer)
             try:
                 writer.close()
             except Exception:
                 pass
+
+    async def _next_request(self, reader, timeout: float):
+        """读一个请求头。返回 (method, target, version, header_blob, rest)；
+        EOF 返回 None；格式错误抛 _BadRequest；超时抛 asyncio.TimeoutError。"""
+        head, rest = await asyncio.wait_for(self._read_head(reader), timeout)
+        if head is None:
+            return None
+        first, _, header_blob = head.partition(b"\r\n")
+        parts = first.decode("latin-1").split(" ", 2)
+        if len(parts) != 3:
+            raise _BadRequest
+        return parts[0], parts[1], parts[2], header_blob, rest
+
+    async def _serve_plain(self, reader, writer, method, target, version,
+                           header_blob, rest):
+        """在同一条客户端连接上串行服务多个请求，直到客户端不再要求复用。"""
+        while True:
+            keep = await self._one_plain(method, target, version, header_blob,
+                                         reader, writer, rest)
+            if not keep:
+                return
+            try:
+                req = await self._next_request(reader, self.idle_timeout)
+            except asyncio.TimeoutError:
+                return                     # 空闲超时：正常关掉，不算失败
+            except _BadRequest:
+                try:
+                    await self._fail(writer, 400, "请求格式错误")
+                except Exception:
+                    pass
+                return
+            if req is None:
+                return                     # 客户端关闭了连接
+            method, target, version, header_blob, rest = req
+            if method.upper() == "CONNECT":
+                await self._fail(writer, 400, "不支持在同一条连接上再次 CONNECT")
+                return
 
     async def _handle_connect(self, target: str, reader, writer, rest: bytes):
         host, _, port_s = target.rpartition(":")
@@ -395,10 +492,12 @@ class Gateway:
         await self._relay(reader, writer, up_r, up_w, entry)
         return entry
 
-    async def _handle_plain(self, method, target, version, header_blob, reader, writer, rest):
+    async def _one_plain(self, method, target, version, header_blob, reader, writer,
+                         rest) -> bool:
+        """服务一个明文请求，返回这条客户端连接是否还能继续用。"""
         if not target.lower().startswith("http://"):
             await self._fail(writer, 400, "只支持代理 http:// 与 CONNECT 请求")
-            return None
+            return False
         parts = urlsplit(target)
         host = parts.hostname or ""
         port = parts.port or 80
@@ -407,16 +506,29 @@ class Gateway:
             path += "?" + parts.query
         action, why = self._route(host, force_proxy=self._force_proxy_requested(writer, header_blob))
         entry = self._log(method=method, host=host, port=port, action=action, why=why)
+        try:
+            return await self._forward_plain(entry, method, host, port, path, version,
+                                             header_blob, reader, writer, rest, action)
+        except BaseException as e:
+            # 让「最近请求」里的条目能反映失败原因，而不是停在「转发中」
+            entry["status"] = "失败"
+            entry["error"] = getattr(e, "strerror", None) or str(e) or e.__class__.__name__
+            raise
+        finally:
+            self.stats["active"] = max(0, self.stats["active"] - 1)
 
+    async def _forward_plain(self, entry, method, host, port, path, version,
+                             header_blob, reader, writer, rest, action) -> bool:
         up_method = method.upper()
-        # 只有「无请求体、响应可定界」的 GET/HEAD 才复用上游连接。
-        # rest 非空说明请求头后面还跟着字节（流水线或没声明的请求体），交给旧路径。
-        reusable = (up_method in ("GET", "HEAD") and not rest
-                    and not _req_has_body(header_blob.decode("latin-1", "replace")))
-        if not reusable:
+        head_txt = header_blob.decode("latin-1", "replace")
+        rplan = _request_plan(head_txt, rest)
+
+        if rplan is None:
+            # 请求体不可定界（chunked / 流水线）：这条连接只能一请求一用，
+            # 上游也只能用 close，靠读到 EOF 判断响应结束。
             up_r, up_w = await self._dial(host, port, action)
             try:
-                headers = self._rewrite_headers(header_blob, host, parts.port or 80, False)
+                headers = self._rewrite_headers(header_blob, host, port, False)
                 req = f"{method} {path} {version}\r\n{headers}\r\n\r\n"
                 up_w.write(req.encode("latin-1", "replace") + rest)
                 await up_w.drain()
@@ -424,11 +536,22 @@ class Gateway:
                 await self._relay(reader, writer, up_r, up_w, entry)
             finally:
                 _close_quietly(up_w)
-            return entry
+            return False
 
+        # ---- 上游这一跳：能定界就保持 keep-alive，与客户端的意愿无关 ----
         key = (action, host.lower(), port)
-        headers = self._rewrite_headers(header_blob, host, parts.port or 80, True)
+        wants_expect = "100-continue" in head_txt.lower()
+        headers = self._rewrite_headers(header_blob, host, port, True,
+                                        strip_expect=wants_expect)
         req_b = f"{method} {path} {version}\r\n{headers}\r\n\r\n".encode("latin-1", "replace")
+
+        body_len = rplan[1] if rplan[0] == "len" else 0
+        body_rest = rest[:body_len]
+        body_left = body_len - len(body_rest)
+        if wants_expect and not rest:
+            # 客户端在等 100 Continue 才发 body，直接由网关应答（上游那头已去掉该头）
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
 
         up_r = up_w = None
         head = b""
@@ -438,9 +561,17 @@ class Gateway:
             if conn is None:
                 conn = await self._dial(host, port, action)
             up_r, up_w = conn
+            consumed = False
             try:
                 up_w.write(req_b)
+                if body_rest:
+                    up_w.write(body_rest)
+                    self._count_up(entry, len(body_rest))
                 await up_w.drain()
+                if body_left:
+                    # 从这里开始要从客户端搬数据，一旦出错就没法重发了
+                    consumed = True
+                    await self._pump_upstream_body(reader, up_w, body_left, entry)
                 head = await asyncio.wait_for(up_r.readuntil(b"\r\n\r\n"),
                                               RESP_HEAD_TIMEOUT)
                 break
@@ -448,8 +579,9 @@ class Gateway:
                     ConnectionError, OSError, asyncio.TimeoutError):
                 _close_quietly(up_w)
                 up_r = up_w = None
-                if not reused:
-                    raise        # 新连接都失败：上游或目标的问题，重试没意义
+                # 只有「拿的是池里的连接、还没读客户端数据、且方法幂等」才值得重发
+                if not reused or consumed or up_method not in IDEMPOTENT:
+                    raise
                 # 复用的连接大概率已被源站按空闲超时回收，换一条新连接重来一次
         if up_r is None:
             raise socks5.SocksError("上游连接已失效")
@@ -468,11 +600,13 @@ class Gateway:
             await writer.drain()
             entry["status"] = "转发中"
             await self._relay(reader, writer, up_r, up_w, entry)
-            return entry
+            return False
 
         # 先定好响应体的定界方式再去写客户端：定界方式非法时还能干净地回 502
         plan = self._body_plan(up_method, status, hdrs)
-        writer.write(_client_head(head))
+        # 客户端连接能否继续用：客户端要复用 + 响应可定界（否则只能靠断开传递结束）
+        client_keep = _wants_keepalive(version, header_blob) and plan[0] != "eof"
+        writer.write(_client_head(head, client_keep))
         entry["status"] = "转发中"
         try:
             body_complete = await self._pump_body(plan, up_r, writer, entry)
@@ -484,7 +618,7 @@ class Gateway:
             self.stats["failed"] += 1
             entry["status"] = "失败"
             entry["error"] = "响应体传输中断"
-            return entry
+            return False
 
         if body_complete and "close" not in (hdrs.get("connection") or "").lower():
             # HTTP/1.0 源站默认不回 keep-alive，只有显式声明才能复用
@@ -497,7 +631,7 @@ class Gateway:
             _close_quietly(up_w)
         entry["status"] = "完成"
         entry["ms"] = int((_now() - entry["t0"]) * 1000)
-        return entry
+        return client_keep and body_complete
 
     # ---------- 上游连接池（仅明文 GET/HEAD） ----------
     def _pool_take(self, key: tuple):
@@ -506,11 +640,11 @@ class Gateway:
         while stack:
             reader, w, ts = stack.pop()
             self._pool_size -= 1
-            if now - ts <= POOL_TTL and not w.is_closing():
+            if now - ts <= POOL_TTL and _liveness_ok(reader, w):
                 if not stack:
                     self._pool.pop(key, None)
                 return reader, w
-            _close_quietly(w)   # 空闲太久或已被关掉，丢弃
+            _close_quietly(w)   # 空闲太久、已被关掉、或对端已断开，丢弃
         if stack is not None:
             self._pool.pop(key, None)
         return None
@@ -537,6 +671,24 @@ class Gateway:
     def _count_down(self, entry: dict, n: int) -> None:
         self.stats["down"] += n
         entry["down"] += n
+
+    def _count_up(self, entry: dict, n: int) -> None:
+        self.stats["up"] += n
+        entry["up"] += n
+
+    async def _pump_upstream_body(self, src, dst, n: int, entry: dict) -> None:
+        """把客户端请求体按精确长度搬到上游（不缓存，边读边转）。"""
+        while n > 0:
+            try:
+                data = await asyncio.wait_for(src.read(min(CHUNK, n)), UP_BODY_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise socks5.SocksError("请求体上传超时") from None
+            if not data:
+                raise asyncio.IncompleteReadError(b"", n)
+            dst.write(data)
+            n -= len(data)
+            self._count_up(entry, len(data))
+            await dst.drain()
 
     async def _pump_exact(self, src, dst, n: int, entry: dict, drain: bool = True) -> None:
         while n > 0:
@@ -620,9 +772,12 @@ class Gateway:
 
     @staticmethod
     def _rewrite_headers(header_blob: bytes, host: str, port: int,
-                         keep_alive: bool = False) -> str:
+                         keep_alive: bool = False, strip_expect: bool = False) -> str:
         drop = {"proxy-connection", "proxy-authorization", "connection", "keep-alive",
                 FORCE_PROXY_HEADER}
+        if strip_expect:
+            # 100-continue 由网关自己应答客户端，上游不必再协商一轮
+            drop.add("expect")
         lines = []
         have_host = False
         for raw in header_blob.split(b"\r\n"):
