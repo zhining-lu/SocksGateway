@@ -174,13 +174,16 @@ def test_chunked_and_empty_responses_are_framed():
     asyncio.run(scenario())
 
 
-def test_request_with_body_uses_legacy_path_and_is_not_pooled():
+def test_request_with_content_length_is_pooled():
+    """带 Content-Length 的请求体可定界，因此请求也能复用上游连接。"""
     async def scenario():
         gw, server, port, paths, accepts = await _start()
         try:
-            resp = await _get(port, "/echo", method="POST", body=b"12345")
-            assert _body(resp) == b"echo:5"
-            assert gw._pool_size == 0, "带请求体时不能复用（无法确认请求体边界）"
+            for _ in range(3):
+                resp = await _get(port, "/echo", method="POST", body=b"12345")
+                assert _body(resp) == b"echo:5"
+            assert accepts() == 1, f"源站建连 {accepts()} 次（应复用为 1 次）"
+            assert gw._pool_size == 1
         finally:
             await gw.stop()
             server.close()
