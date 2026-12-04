@@ -8,12 +8,16 @@
 没有连接池、没有连接复用、不做响应体定界、不改写响应头：
 一条客户端连接 = 一个目标 = 一条上游连接，转发结束即断开。
 
-HTTP 明文请求与 CONNECT 只剩两处差别，都是协议本身要求的：
+HTTP 明文请求与 CONNECT 只剩三处差别：
 - 目标从哪取：CONNECT 取 authority（host:port），明文请求取 URL 里的 host:port；
 - 明文请求要把请求行从 absolute-form 改写成 origin-form，并置 `Connection: close`
   —— 源站只认 origin-form，而 close 让「一请求一连接」在两端语义一致，
-  转发在 FIN 处有确定的结束点。
-建立连接之后两条路走同一个 _relay，没有任何按协议分支的转发逻辑。
+  转发在 FIN 处有确定的结束点；
+- 收尾宽限给谁：明文 HTTP 只在上行先结束时留——客户端发完请求就半关闭是
+  合法行为，此刻响应可能还在路上，立即 cancel 会把它掐断；CONNECT 任一
+  方向先结束都留（隧道的主动关闭方不固定）。响应方向先结束时两条路都
+  立即收尾，不等客户端关 socket（见 _relay）。
+建立连接之后两条路走同一个 _relay，字节搬运没有任何按协议分支的逻辑。
 """
 from __future__ import annotations
 
@@ -391,8 +395,12 @@ class Gateway:
                     await up_w.drain()
                 # 真正开始搬运之后，源站的响应字节会直接透给客户端，出错只能断开
                 entry["connected"] = True
+                # 两条路都用 RELAY_LINGER，差别只在宽限的适用方向：
+                # 明文 HTTP 仅在上行先结束时等（客户端发完请求就半关闭时，
+                # 响应还得留时间把尾巴发完）；CONNECT 任一方向先结束都等。
                 await self._relay(reader, writer, up_r, up_w, entry,
-                                  linger=RELAY_LINGER if is_connect else 0.0)
+                                  linger=RELAY_LINGER,
+                                  up_first_only=not is_connect)
             finally:
                 _close_quietly(up_w)
         except BaseException as e:
@@ -423,12 +431,16 @@ class Gateway:
                 + b"\r\n".join(lines) + b"\r\n\r\n")
 
     # ---------- 双向转发 ----------
-    async def _relay(self, cr, cw, ur, uw, entry: dict, linger: float = 0.0):
+    async def _relay(self, cr, cw, ur, uw, entry: dict, linger: float = 0.0,
+                     up_first_only: bool = False):
         """两个方向各一个 pipe，读到 EOF 就只发 FIN。
 
-        linger 只给 CONNECT 隧道用：一个方向结束时给另一方向留点时间把尾巴发完。
-        明文 HTTP 用 0——响应方向一结束，这次转发就结束了，不必等客户端关 socket
-        （否则日志里的耗时会被宽限期撑大，task 也白占着）。
+        linger 是一个方向结束后给另一方向的宽限；up_first_only 决定何时给：
+        - False（CONNECT）：任一方向先结束都给——隧道的主动关闭方不固定；
+        - True（明文 HTTP）：仅上行（请求方向）先结束时给。客户端发完请求
+          就半关闭是合法行为，此刻响应可能还在路上，立即 cancel 会把它掐断；
+          响应方向先结束则这次转发已经完成，照旧立即收尾，不等客户端关
+          socket（日志耗时和 task 寿命都不该被宽限撑大）。
         """
         async def pipe(src, dst, key, finish_on_end=False):
             try:
@@ -450,12 +462,15 @@ class Gateway:
                 if finish_on_end and entry["status"] != "完成":
                     self._finish(entry)      # 响应方向结束即为本次转发的耗时
 
-        tasks = [asyncio.create_task(pipe(cr, uw, "up")),
-                 asyncio.create_task(pipe(ur, cw, "down", finish_on_end=True))]
+        up_pipe = asyncio.create_task(pipe(cr, uw, "up"))
+        down_pipe = asyncio.create_task(pipe(ur, cw, "down", finish_on_end=True))
+        tasks = [up_pipe, down_pipe]
         try:
             _done, pending = await asyncio.wait(
                 tasks, return_when=asyncio.FIRST_COMPLETED)
-            if pending and linger > 0:
+            # 上行先结束而响应方向还没完：留宽限等响应把尾巴发完；
+            # 响应方向先结束则转发已完成，立即收尾，不等客户端关 socket。
+            if pending and linger > 0 and (not up_first_only or up_pipe in _done):
                 await asyncio.wait(pending, timeout=linger)
         finally:
             for t in tasks:

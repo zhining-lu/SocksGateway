@@ -91,12 +91,18 @@ def test_plain_request_is_rewritten_and_forwarded():
 def test_connect_is_a_raw_tunnel():
     async def scenario():
         async def echo(reader, writer):
-            while True:
-                chunk = await reader.read(65536)
-                if not chunk:
-                    return
-                writer.write(chunk)
-                await writer.drain()
+            try:
+                while True:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        return
+                    writer.write(chunk)
+                    await writer.drain()
+            finally:
+                # 源站收到 EOF 后必须显式关连接：CPython 的 start_server 不会
+                # 在 handler 正常返回时自动关 transport（streams.py 只在 handler
+                # 被取消或抛异常时才 close），不关的话 FIN 传不回网关。
+                writer.close()
 
         eserver = await asyncio.start_server(echo, "127.0.0.1", 0)
         eport = eserver.sockets[0].getsockname()[1]
@@ -235,6 +241,38 @@ def test_entry_finishes_without_waiting_for_client_close():
     asyncio.run(scenario())
 
 
+def test_plain_request_survives_client_half_close():
+    """客户端发完请求就立刻半关闭：上行先 EOF，响应不能被掐断。
+
+    回归：明文 HTTP 原来不带宽限，上行一结束就 cancel 下行，此刻响应还在
+    源站手里没发出来，客户端只能收到一个空 FIN。现在与 CONNECT 一致——
+    上行先结束时留宽限，等响应到齐后照常转发、转发完再关。
+    """
+    async def scenario():
+        async def handler(writer, raw):
+            await asyncio.sleep(0.2)             # 确保响应晚于客户端的 FIN 才写
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+
+        server, oport, _seen = await _origin(handler)
+        gw, port = await _gw()
+        try:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(f"GET http://127.0.0.1:{oport}/ HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{oport}\r\n\r\n".encode())
+            await w.drain()
+            w.write_eof()                        # 发完请求立刻半关闭
+            data = await asyncio.wait_for(r.read(), 3)
+            assert data.endswith(b"ok"), data
+            entry = gw.snapshot()["log"][0]
+            assert entry["status"] == "完成", entry
+            w.close()
+        finally:
+            server.close()
+            await gw.stop()
+    asyncio.run(scenario())
+
+
 def test_dns_cache_is_keyed_by_port():
     """addrinfo 里带着端口：只按 host 缓存会让 80 的地址被拿去连 443。"""
     from core.gateway import _DNS
@@ -250,12 +288,15 @@ def test_same_host_two_ports_in_one_gateway():
     """先访问 http 再 CONNECT 同主机的另一个端口，不能复用 80 的解析结果。"""
     async def scenario():
         async def echo(reader, writer):
-            while True:
-                chunk = await reader.read(65536)
-                if not chunk:
-                    return
-                writer.write(chunk)
-                await writer.drain()
+            try:
+                while True:
+                    chunk = await reader.read(65536)
+                    if not chunk:
+                        return
+                    writer.write(chunk)
+                    await writer.drain()
+            finally:
+                writer.close()   # 同上：handler 返回不会自动关 transport
 
         async def handler(writer, raw):
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
