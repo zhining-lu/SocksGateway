@@ -4,7 +4,7 @@
 1. 明文请求只做最小改写（absolute-form → origin-form、Connection: close），
    其余头字节级透传；
 2. CONNECT 回 200 之后按裸隧道双向搬字节；
-3. 没有连接池 / 复用——连不上就是 502，且「最近请求」里的条目要能反映失败。
+3. 没有连接池 / 复用——连不上就是 502，且「最近连接」里的条目要能反映失败。
 """
 import asyncio
 
@@ -167,7 +167,7 @@ def test_dial_failure_returns_502_and_marks_log_entry():
             assert gw.stats["failed"] == 1
             entry = gw.snapshot()["log"][0]
             assert entry["status"] == "失败", entry
-            assert entry["error"], entry             # 失败原因要落到「最近请求」里
+            assert entry["error"], entry             # 失败原因要落到「最近连接」里
         finally:
             await gw.stop()
     asyncio.run(scenario())

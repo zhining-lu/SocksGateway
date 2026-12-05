@@ -17,7 +17,7 @@
 
   const PAGE_META = {
     overview: ["概览", "本地 SOCKS5h 网关运行状态与实时流量"],
-    requests: ["最近请求", "实时查看网关转发的每一条连接"],
+    requests: ["最近连接", "实时查看网关转发的每一条连接"],
     server: ["代理服务器", "上游 SOCKS5 地址、网关监听与不代理列表"],
     switch: ["切换规则", "按域名决定走代理还是直连"],
     rulelist: ["规则列表", "订阅 AutoProxy / gfwlist 规则并自动分流"],
@@ -52,7 +52,7 @@
     return String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
       ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
-  /* ---------------- 复制（最近请求） ---------------- */
+  /* ---------------- 复制（最近连接） ---------------- */
   function fallbackCopy(text) {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -286,7 +286,7 @@
     if (key === lastLogKey) return;
     lastLogKey = key;
     if (!log || !log.length) {
-      body.innerHTML = `<tr class="empty"><td colspan="7">暂无请求，启动网关后这里会实时刷新</td></tr>`;
+      body.innerHTML = `<tr class="empty"><td colspan="7">暂无连接，启动网关后这里会实时刷新</td></tr>`;
       $("#log-count").textContent = "0 条";
       return;
     }
@@ -518,9 +518,9 @@
 
   function bindRequests() {
     $("#btn-log-copy").addEventListener("click", async () => {
-      if (!lastLog.length) { toast("暂无请求可复制", "err"); return; }
+      if (!lastLog.length) { toast("暂无连接可复制", "err"); return; }
       await copyText(logTableText(lastLog));
-      toast(`已复制 ${lastLog.length} 条请求`, "ok");
+      toast(`已复制 ${lastLog.length} 条连接`, "ok");
     });
   }
 
