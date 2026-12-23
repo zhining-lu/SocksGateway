@@ -375,10 +375,12 @@ class Api:
                 body = e.read().decode("utf-8", "replace").strip()
             except Exception:  # noqa: BLE001
                 pass
-            # 网关自己生成的 502（带 "Socks Gateway:" 前缀）说明链路没打通：
-            # 之前一律当成「网关可达」报成功，界面上就出现了绿色的「成功（HTTP 502）」。
-            if e.code == 502 and body.startswith("Socks Gateway:"):
-                reason = body.split(":", 1)[1].strip() or "未知原因"
+            # 网关自己生成的 502（HTML 错误页，顶部带 "<!-- Socks Gateway: … -->"
+            # 摘要注释）说明链路没打通：之前一律当成「网关可达」报成功，
+            # 界面上就出现了绿色的「成功（HTTP 502）」。
+            marker = "<!-- Socks Gateway: "
+            if e.code == 502 and marker in body:
+                reason = body.split(marker, 1)[1].split("-->", 1)[0].strip() or "未知原因"
                 return {"ok": False,
                         "message": f"经网关走上游访问失败：{reason}"
                                    f"（{int((time.time() - t0) * 1000)} ms）"}
