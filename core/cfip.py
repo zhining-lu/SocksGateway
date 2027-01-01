@@ -654,7 +654,14 @@ def _tcp_screen(ip: str, port: int, timeout: float, stop: threading.Event,
 
 
 def _build_request(url: str) -> tuple[bool, str, int, bytes]:
-    """把测速/检查网址解析成 (https, host, port, 请求报文)。"""
+    """把测速/检查网址解析成 (https, host, port, 请求报文)。
+
+    请求头伪装成 Chrome 的页面导航请求（真实 UA / sec-ch-ua / sec-fetch-* 等），
+    降低被测速端点的 Bot 风控识别并返回 429 的概率。两处刻意保留差异：
+    - Accept-Encoding 仍是 identity：测速要按原始响应体字节计速，gzip/br 压缩
+      会让速度失真；
+    - Connection 仍是 close：下载循环靠对端关闭连接判定单次响应结束。
+    """
     u = urllib.parse.urlsplit(url)
     https = (u.scheme or "https").lower() == "https"
     host = u.hostname or "speed.cloudflare.com"
@@ -664,9 +671,19 @@ def _build_request(url: str) -> tuple[bool, str, int, bytes]:
         path += "?" + u.query
     req = (f"GET {path} HTTP/1.1\r\n"
            f"Host: {host}\r\n"
-           "User-Agent: SocksGateway-CFIP/1.0\r\n"
-           "Accept: */*\r\n"
+           "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\n"
+           "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
+           "image/webp,image/apng,*/*;q=0.8\r\n"
+           "Accept-Language: zh-CN,zh;q=0.9\r\n"
            "Accept-Encoding: identity\r\n"
+           "sec-ch-ua: \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"\r\n"
+           "sec-ch-ua-mobile: ?0\r\n"
+           "sec-ch-ua-platform: \"Windows\"\r\n"
+           "sec-fetch-dest: document\r\n"
+           "sec-fetch-mode: navigate\r\n"
+           "sec-fetch-site: none\r\n"
+           "Upgrade-Insecure-Requests: 1\r\n"
            "Connection: close\r\n\r\n").encode("ascii")
     return https, host, port, req
 
@@ -892,21 +909,12 @@ def _check_url(ip: str, url: str, timeout: float,
 
     连接目标 IP（HTTP 80 / HTTPS 443），Host 与 SNI 用测试链接的域名，
     等价于「把 DNS 强行指向这个 IP 再打开网址」，验证 IP 对该站点真的可用。
+    请求头复用 _build_request 的 Chrome 伪装特征，避免被目标站点的
+    Bot 风控误拦（否则可用性会被低估）。
     """
-    u = urllib.parse.urlsplit(url)
-    host = u.hostname
+    https, host, port, req = _build_request(url)
     if not host:
         return 0
-    https = (u.scheme or "http").lower() == "https"
-    port = u.port or (443 if https else 80)
-    path = u.path or "/"
-    if u.query:
-        path += "?" + u.query
-    req = (f"GET {path} HTTP/1.1\r\n"
-           f"Host: {host}\r\n"
-           "User-Agent: Mozilla/5.0 SocksGateway-Check\r\n"
-           "Accept: */*\r\n"
-           "Connection: close\r\n\r\n").encode("iso-8859-1")
     sock = None
     try:
         sock = socket.create_connection((ip, port), timeout=timeout)

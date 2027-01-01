@@ -433,3 +433,7 @@ details.grid-2, .pad.grid-2 { display: grid; grid-template-columns: repeat(2, mi
   border-radius: 5px; transition: width .5s ease;
 }
 .cfip-msg { margin-top: 8px; font-size: 12px; color: var(--muted); }
+/* 优选节点：顶部汇总与测速结果表文字可选中复制（全局是 user-select:none，
+   与「最近连接」的 .log-wrap 同一做法） */
+.cfip-meta-grid { user-select: text; }
+#cfip-result-body td { user-select: text; }
