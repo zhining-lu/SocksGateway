@@ -41,10 +41,10 @@ DEFAULT_RANGES = [
 DEFAULT_CONF = {
     "port": 443,
     "count": 500,
-    "test_times": 20,
+    "test_times": 10,
     "max_latency": 200,
     "min_latency": 0,
-    "threads": 20,
+    "threads": 10,
     "max_jitter": 100,
     "speed_count": 20,
     "speed_seconds": 10,
@@ -141,6 +141,13 @@ def migrate_conf(conf: dict) -> dict:
         if c.get("speed_seconds") == 6:
             c["speed_seconds"] = DEFAULT_CONF["speed_seconds"]
         c["_defaults_v5"] = True
+    if not c.get("_defaults_v6"):
+        # 新默认：延迟并发 20→10、每个 IP 测速次数 20→10（测速更快、对路由器压力更小）
+        if c.get("threads") == 20:
+            c["threads"] = DEFAULT_CONF["threads"]
+        if c.get("test_times") == 20:
+            c["test_times"] = DEFAULT_CONF["test_times"]
+        c["_defaults_v6"] = True
     c.pop("expand_neighbors", None)      # 已移除的功能，清掉旧配置里的残留键
     c.pop("min_speed", None)             # 已去掉的「速度下限」配置项
     c.pop("max_loss", None)              # 已去掉的「丢包率上限」配置项

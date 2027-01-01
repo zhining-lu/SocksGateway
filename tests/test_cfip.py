@@ -12,11 +12,11 @@ def test_normalize_conf_defaults():
     c = cfip.normalize_conf(None)
     assert c["port"] == 443
     assert c["count"] == 500
-    assert c["test_times"] == 20
+    assert c["test_times"] == 10
     assert c["max_latency"] == 200
     assert "max_loss" not in c
     assert c["max_jitter"] == 100
-    assert c["threads"] == 20
+    assert c["threads"] == 10
     assert c["speed_count"] == 20
     assert c["speed_seconds"] == 10
     assert "speed_conns" not in c
@@ -34,15 +34,16 @@ def test_migrate_conf_upgrades_old_defaults_once():
     })
     c = cfip.migrate_conf(old)
     assert c["count"] == 500             # 500 → 1000 → 500
-    assert c["test_times"] == 20         # 4 → 5 → 20
+    assert c["test_times"] == 10         # 4 → 5 → 20 → 10
     assert c["speed_seconds"] == 10
     assert c["speed_count"] == 20
     assert "min_speed" not in c          # 已去掉的配置项被清掉
     assert "max_loss" not in c
-    assert c["threads"] == 20            # 100 → 50 → 20
+    assert c["threads"] == 10            # 100 → 50 → 20 → 10
     assert c["_defaults_v2"] is True
     assert c["_defaults_v4"] is True
     assert c["_defaults_v5"] is True
+    assert c["_defaults_v6"] is True
     # 只迁一次：之后用户手动改回旧值不会被再次覆盖
     c["count"] = 1000
     c["threads"] = 50
@@ -67,6 +68,24 @@ def test_migrate_conf_v5_download_defaults():
     assert c["speed_seconds"] == 10
 
 
+def test_migrate_conf_v6_latency_defaults():
+    old = cfip.normalize_conf({})
+    old["threads"] = 20
+    old["test_times"] = 20
+    old["_defaults_v6"] = False
+    c = cfip.migrate_conf(old)
+    assert c["threads"] == 10
+    assert c["test_times"] == 10
+    # 用户手动改过的非旧默认值保持不变
+    old2 = cfip.normalize_conf({})
+    old2["threads"] = 15
+    old2["test_times"] = 7
+    old2["_defaults_v6"] = False
+    c2 = cfip.migrate_conf(old2)
+    assert c2["threads"] == 15
+    assert c2["test_times"] == 7
+
+
 def test_migrate_conf_keeps_customized_values():
     custom = cfip.normalize_conf({"count": 800, "test_times": 3, "max_loss": 0.0})
     c = cfip.migrate_conf(custom)
@@ -75,7 +94,7 @@ def test_migrate_conf_keeps_customized_values():
     assert c["speed_seconds"] == 10
     assert c["speed_count"] == 20
     assert "min_speed" not in c
-    assert c["threads"] == 20
+    assert c["threads"] == 10
 
 
 def test_normalize_conf_clamps():

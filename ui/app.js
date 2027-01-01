@@ -244,8 +244,8 @@
     $("#f-cfip-ipfile").value = cf.ip_file || "";
     $("#f-cfip-port").value = cf.port || 443;
     $("#f-cfip-count").value = cf.count || 500;
-    $("#f-cfip-threads").value = cf.threads || 20;
-    $("#f-cfip-times").value = cf.test_times || 20;
+    $("#f-cfip-threads").value = cf.threads || 10;
+    $("#f-cfip-times").value = cf.test_times || 10;
     $("#f-cfip-tl").value = cf.max_latency || 200;
     $("#f-cfip-tll").value = cf.min_latency || 0;
     $("#f-cfip-jitter").value = cf.max_jitter != null ? cf.max_jitter : 100;
@@ -305,12 +305,6 @@
       if (!cfipHosts.domain) el.textContent = "需填写可用性检查网址";
       else if (cfipHosts.ip) el.textContent = `${cfipHosts.domain} → ${cfipHosts.ip}`;
       else el.textContent = `${cfipHosts.domain}（未设置）`;
-    }
-    const btn = $("#btn-cfip-hosts");
-    if (btn) {
-      btn.title = cfipHosts.domain
-        ? `默认将最佳 IP 写入 hosts（${cfipHosts.domain}）`
-        : "请先在「可用性检查网址」填写域名";
     }
     if (changed && cfipRows.length) renderCfipResults(cfipRows);
   }
@@ -388,8 +382,8 @@
     };
     num("#f-cfip-port", "port", 443);
     num("#f-cfip-count", "count", 500);
-    num("#f-cfip-threads", "threads", 20);
-    num("#f-cfip-times", "test_times", 20);
+    num("#f-cfip-threads", "threads", 10);
+    num("#f-cfip-times", "test_times", 10);
     num("#f-cfip-tl", "max_latency", 200);
     num("#f-cfip-tll", "min_latency", 0);
     num("#f-cfip-jitter", "max_jitter", 100);
@@ -423,9 +417,6 @@
       C.cfip.test_url = e.target.value.trim();
       await saveCfgNow();
       pollCfipOnce().catch(() => {});   // 刷新 hosts 域名/当前绑定显示
-    });
-    $("#btn-cfip-hosts").addEventListener("click", (e) => {
-      applyCfipHosts("", e.currentTarget);
     });
     $("#cfip-result-body").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-cfip-hosts]");

@@ -410,6 +410,12 @@ details.grid-2, .pad.grid-2 { display: grid; grid-template-columns: repeat(2, mi
   .card-head { flex-wrap: wrap; }
 }
 
+/* 优选节点：操作按钮靠右 */
+.cfip-actions { justify-content: flex-end; }
+.cfip-meta-grid { align-items: center; }
+#cfip-best { font-family: Consolas, monospace; }
+.cfip-save-row { justify-content: space-between; }
+
 /* 优选节点：测速进度条 */
 .cfip-progress { margin-top: 16px; }
 .cfip-progress-head {

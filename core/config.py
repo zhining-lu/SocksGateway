@@ -62,10 +62,10 @@ DEFAULT_CONFIG = {
         "ip_file": "",          # 自定义 IP 段文件（留空 = 内置 Cloudflare 官方网段）
         "port": 443,            # 延迟测速端口
         "count": 500,           # 随机采样参与延迟测速的 IP 数量
-        "test_times": 20,       # 每个 IP 的延迟测速次数（TCP 连接，另有 1 次预热不计分）
+        "test_times": 10,       # 每个 IP 的延迟测速次数（TCP 连接，另有 1 次预热不计分）
         "max_latency": 200,     # 平均延迟上限（ms），对应 cfst -tl
         "min_latency": 0,       # 平均延迟下限（ms），对应 cfst -tll
-        "threads": 20,          # 延迟测速并发数（仅 TCP 连接；下载测速按 IP 串行）
+        "threads": 10,          # 延迟测速并发数（仅 TCP 连接；下载测速按 IP 串行）
         "max_jitter": 100,      # 延迟波动上限（ms，多次测速最大-最小差值），0=不启用
         "speed_test": True,     # 是否做下载测速
         "speed_url": "https://speed.cloudflare.com/__down?bytes=50000000",  # 下载测速网址

@@ -110,8 +110,8 @@ Windows 的「系统代理」只认 HTTP 代理，不认 SOCKS；而 `socks=host
 **最终结果只按下载速度降序排序**（同速再比丢包率、延迟、极差）；未开启下载测速时退化为按丢包率、
 延迟、极差升序。下载速度稳定性（0.5 秒分段速率的平滑度）仍会统计并显示在下载速度的悬停提示里。
 最佳 IP 与全部结果写入配置持久保存。
-旧版配置里仍是旧默认值的项（随机 IP 数 500→1000→500、测速次数 4→5→20、下载时长 6→10 秒、
-下载数量 10→20、延迟并发 100→50→20）会在启动时一次性升级，用户手动改过的值不受影响。
+旧版配置里仍是旧默认值的项（随机 IP 数 500→1000→500、测速次数 4→5→20→10、下载时长 6→10 秒、
+下载数量 10→20、延迟并发 100→50→20→10）会在启动时一次性升级，用户手动改过的值不受影响。
 「速度下限」「丢包率上限」配置项已去掉：下载测速固定按「单个 IP 下载时长」跑满。
 下载测速按 IP 串行执行（一次只测一个 IP），每个 IP 固定用 1 条连接下载。
 
@@ -122,10 +122,10 @@ Windows 的「系统代理」只认 HTTP 代理，不认 SOCKS；而 `socks=host
 | IP 段文件 | `-f ip.txt` | 内置 Cloudflare 官方网段 |
 | 延迟测速端口 | （内置 443） | 443 |
 | 随机采样 IP 数量 | `‑n`（近似） | 500 |
-| 每个 IP 延迟测速次数 | `-t` | 20 |
+| 每个 IP 延迟测速次数 | `-t` | 10 |
 | 平均延迟上限 / 下限 | `-tl` / `-tll` | 200 / 0 |
 | 延迟波动上限 | （内置 100） | 100 |
-| 延迟测速并发数 | （内置 200） | 20 |
+| 延迟测速并发数 | （内置 200） | 10 |
 | 下载测速网址 | `-url` | `https://speed.cloudflare.com/__down?bytes=50000000`（官方地址 ≥100MB 会被风控 403） |
 | 可用性检查网址 | （无对应） | 空（跳过检查） |
 | 下载测速 IP 数量 | `-dn` | 20 |
@@ -136,10 +136,10 @@ Windows 的「系统代理」只认 HTTP 代理，不认 SOCKS；而 `socks=host
 
 ### 设置本地 Hosts
 
-参照 [cfst_hosts.bat](https://github.com/XIU2/CloudflareSpeedTest) 的做法，页面提供「设置本地 Hosts」：
-默认把**最佳 IP** 写入系统 hosts（`C:\Windows\System32\drivers\etc\hosts`），
-绑定的**域名取自「可用性检查网址」的主机名**（例如填 `https://www.ehadoop.bond` 就绑定 `www.ehadoop.bond`）；
-也可以点结果表里任意一行的「设为 Hosts」改用该 IP。当前已生效的 IP 会标记为「已写入」。
+参照 [cfst_hosts.bat](https://github.com/XIU2/CloudflareSpeedTest) 的做法，结果表里每条测速结果都有「设为 Hosts」：
+把该行 IP 写入系统 hosts（`C:\Windows\System32\drivers\etc\hosts`），
+绑定的**域名取自「可用性检查网址」的主机名**（例如填 `https://www.ehadoop.bond` 就绑定 `www.ehadoop.bond`）。
+当前已生效的 IP 会标记为「已写入」，页面顶部同时显示当前 Hosts 绑定。
 
 - 只替换目标域名的映射，同一域名的旧记录（含重复行、多别名行里的该域名）会被清理，其它 hosts 行原样保留；
 - 写入前把原 hosts 备份到 `%APPDATA%\SocksGateway\hosts-backups\hosts_backup_*.bin`；
