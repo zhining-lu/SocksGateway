@@ -609,7 +609,7 @@ def test_availability_check_reports_status_when_all_fail(monkeypatch):
 
 
 def test_download_all_fail_message_includes_status_counts(monkeypatch):
-    """下载测速全部失败时，错误信息汇总各候选的失败原因统计。"""
+    """下载测速全部失败时，错误信息汇总失败原因统计并列出每个候选的明细。"""
     ips = [f"10.0.2.{i + 1}" for i in range(5)]
     index = {ip: i for i, ip in enumerate(ips)}
 
@@ -640,6 +640,57 @@ def test_download_all_fail_message_includes_status_counts(monkeypatch):
     assert "下载测速全部失败（检查 3 个：" in msg
     assert "HTTP 429 ×2" in msg
     assert "连接失败 ×1" in msg
+
+
+def test_speed_status_summary_counts_success_and_failure():
+    """按数量简要汇总：失败时给出原因计数，全部成功只报个数。"""
+    rows = [
+        {"ip": "104.16.1.5", "speed": 3.2, "speed_note": ""},
+        {"ip": "104.16.1.6", "speed": 0.0, "speed_note": "HTTP 429"},
+        {"ip": "104.16.1.7", "speed": 0.0, "speed_note": ""},
+        {"ip": "104.16.1.8", "speed": 12.0, "speed_note": ""},
+    ]
+    assert cfip.speed_status_summary(rows) == "成功 2 个、失败 2 个（HTTP 429 ×1、速度过低 ×1）"
+    assert cfip.speed_status_summary([{"ip": "1.1.1.1", "speed": 5.0}]) == "成功 1 个"
+    assert cfip.speed_status_summary([]) == ""
+    assert cfip.speed_status_summary(None) == ""
+
+
+def test_run_done_message_includes_speed_summary(monkeypatch):
+    """下载测速完成时（部分候选失败也算完成），完成提示简要汇总候选情况。"""
+    ips = [f"10.0.3.{i + 1}" for i in range(5)]
+    index = {ip: i for i, ip in enumerate(ips)}
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 0.0, "speed": 0.0}
+
+    def fake_ping(ip, port, times, timeout, stop, **kw):
+        return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 1.0, "speed": 0.0}
+
+    def fake_download(ip, url, seconds, stop, conns=1):
+        if index[ip] == 1:                       # 第二个候选失败（HTTP 429）
+            return {"speed": 0.0, "note": "HTTP 429", "stability": 1.0}
+        return {"speed": 2.5 + index[ip], "note": "", "stability": 0.95}
+
+    monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
+    monkeypatch.setattr(cfip, "sample_ips", lambda ranges, count, *a, **k: ips)
+    monkeypatch.setattr(cfip, "sample_second_round", lambda *a, **k: [])
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
+    monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
+    monkeypatch.setattr(cfip, "_download_speed_detail", fake_download)
+
+    conf = _fake_check_conf(speed_test=True, test_url="", speed_count=2, results=2)
+    tester = cfip.CfIpTester()
+    tester._run(conf, None)                      # 直接同步跑完，不开后台线程
+    snap = tester.snapshot()
+    assert snap["stage"] == "done"
+    assert "测速完成，共 1 个 IP 通过筛选" in snap["message"]
+    assert "下载测速：成功 1 个、失败 1 个（HTTP 429 ×1）" in snap["message"]
+    # 结果表只保留下载成功的候选
+    assert [r["ip"] for r in snap["results"]] == ["10.0.3.1"]
+    assert snap["speed_summary"] == "成功 1 个、失败 1 个（HTTP 429 ×1）"
 
 
 # ---------------- 快速测速 ----------------

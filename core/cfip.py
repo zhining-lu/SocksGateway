@@ -15,7 +15,9 @@
    不够时继续往后补查（上限 max(4×候选数, 60) 个）；
 5. 对通过检查的延迟前 N 个 IP 做真实下载测速（TLS SNI 指向测速地址的域名，
    直连候选 IP），统计 MB/s 与持续吞吐稳定性（0.5 秒分段速率的一致性）；
-6. 最终结果只按下载速度降序输出（同速再比丢包率/延迟/极差）。
+6. 最终结果只按下载速度降序输出（同速再比丢包率/延迟/极差）。下载测速结束时
+   无论整体成败，完成提示里都会简要汇总候选情况（成功/失败个数与失败原因计数，
+   口径与全部失败时的统计一致），不逐 IP 列出。
 
 另提供「快速测速」：以上次测速结果（seed_results / last_results）为种子，加上每个种子
 同 /24 的邻居与同 /16 的随机采样（采样总数 = 随机采样 IP 数量的一半），跳过首轮全量
@@ -940,7 +942,8 @@ class CfIpTester:
         self._stop = threading.Event()
         self._state = {"stage": "idle", "tested": 0, "total": 0,
                        "speed_done": 0, "speed_total": 0,
-                       "message": "", "results": [], "best_ip": ""}
+                       "message": "", "results": [], "best_ip": "",
+                       "speed_summary": ""}
 
     # ---- 对外 ----
     def running(self) -> bool:
@@ -1031,21 +1034,26 @@ class CfIpTester:
     def _run(self, conf: dict, on_done, quick: bool = False,
              retest: bool = False) -> None:
         try:
+            self._set(speed_summary="")          # 每轮开始清掉上一轮的下载测速明细
             if retest:
                 # 结果 IP 重测：原顺序只更新数据，不走排名/淘汰流程
                 rows = self._retest(conf)
                 with self._lock:
+                    summary = self._state.get("speed_summary", "")
                     self._state.update(
                         stage="done", results=rows,
                         best_ip=rows[0]["ip"] if rows else "",
-                        message=f"结果重测完成，已按原顺序更新 {len(rows)} 个 IP 的测速数据")
+                        message=f"结果重测完成，已按原顺序更新 {len(rows)} 个 IP 的测速数据"
+                                + (f"；下载测速：{summary}" if summary else ""))
             else:
                 results = self._test(conf, quick=quick)
                 rows = rank_results(results, conf["results"])
                 with self._lock:
+                    summary = self._state.get("speed_summary", "")
                     self._state.update(stage="done", results=rows,
                                        best_ip=rows[0]["ip"] if rows else "",
-                                       message=f"测速完成，共 {len(results)} 个 IP 通过筛选")
+                                       message=f"测速完成，共 {len(results)} 个 IP 通过筛选"
+                                               + (f"；下载测速：{summary}" if summary else ""))
             if on_done:
                 try:
                     on_done(rows)
@@ -1120,6 +1128,7 @@ class CfIpTester:
                     r["speed_stability"] = 1.0
                     r["speed_note"] = "连接失败"
                 self._set(speed_done=i)
+            self._set(speed_summary=speed_status_summary(targets))
             if self._stop.is_set():
                 raise RuntimeError("已停止")
         return rows
@@ -1256,6 +1265,7 @@ class CfIpTester:
                     r["speed_stability"] = 1.0
                     r["speed_note"] = "连接失败"
                 self._set(speed_done=i)
+            self._set(speed_summary=speed_status_summary(candidates))
             if self._stop.is_set():
                 raise RuntimeError("已停止")
             if not any(r["speed"] > 0 for r in candidates):
@@ -1280,6 +1290,31 @@ class CfIpTester:
         if self._stop.is_set():
             raise RuntimeError("已停止")
         return rows
+
+
+def speed_status_summary(candidates: list[dict]) -> str:
+    """把下载测速候选汇总成简短状态文案（参照全部失败提示的统计口径，按数量汇总）。
+
+    下载测速结束时无论整体成败，提示里都给出候选的总体情况，不逐 IP 列出：
+    - 成功与失败并存：`成功 2 个、失败 1 个（HTTP 429 ×1）`；
+    - 全部成功：`成功 3 个`。
+    失败原因取 speed_note（缺失时兜底「速度过低」），按出现次数降序排列。
+    """
+    rows = [r for r in candidates or [] if r]
+    if not rows:
+        return ""
+    ok = sum(1 for r in rows if float(r.get("speed") or 0) > 0)
+    if ok == len(rows):
+        return f"成功 {ok} 个"
+    fail_counts: dict[str, int] = {}
+    for r in rows:
+        if float(r.get("speed") or 0) > 0:
+            continue
+        note = r.get("speed_note") or "速度过低"
+        fail_counts[note] = fail_counts.get(note, 0) + 1
+    parts = [f"{k} ×{v}"
+             for k, v in sorted(fail_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return f"成功 {ok} 个、失败 {len(rows) - ok} 个（{'、'.join(parts)}）"
 
 
 def pick_ip_file() -> str:
