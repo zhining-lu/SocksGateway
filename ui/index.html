@@ -341,6 +341,7 @@
           <div class="pad">
             <div class="btn-row cfip-actions" style="margin-top:0">
               <button class="btn primary" id="btn-cfip-start">开始测速</button>
+              <button class="btn" id="btn-cfip-quick" title="基于上次测速结果采样少量 IP 快速复测（约 30~60 秒）">快速测速</button>
               <button class="btn" id="btn-cfip-stop" disabled>停止</button>
             </div>
             <div class="cfip-progress" id="cfip-progress" hidden>
@@ -355,7 +356,7 @@
               <div><span class="muted">最近测速</span><b id="cfip-last">尚未测速</b></div>
               <div><span class="muted">Hosts 绑定</span><b id="cfip-hosts">—</b></div>
             </div>
-            <p class="hint">测出的优选 IP 可用于 Cloudflare CDN 站点的 Hosts 绑定、自建节点配置等场景。测速为直连，不经过上游代理。延迟结果按丢包率优先排序；二次采样按首轮表现挑选重点 /16 网段、避开已测 /24；最终结果只按下载速度从高到低排序。在结果表里点「设为 Hosts」可把该 IP 绑定到「可用性检查网址」的域名；写入需要管理员权限（会弹 UAC），修改前自动备份 hosts 并刷新 DNS 缓存。</p>
+            <p class="hint">测出的优选 IP 可用于 Cloudflare CDN 站点的 Hosts 绑定、自建节点配置等场景。测速为直连，不经过上游代理。延迟结果按丢包率优先排序；二次采样按首轮表现挑选重点 /16 网段、避开已测 /24；最终结果只按下载速度从高到低排序。「快速测速」基于上次结果采样 IP（结果 IP + 同 /24 邻居 + 同 /16 采样，采样总数为随机采样 IP 数量的一半）复测，跳过全量采样，其余运行参数与普通测速一致。在结果表里点「设为 Hosts」可把该 IP 绑定到「可用性检查网址」的域名；写入需要管理员权限（会弹 UAC），修改前自动备份 hosts 并刷新 DNS 缓存。</p>
           </div>
         </div>
 

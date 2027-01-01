@@ -567,3 +567,160 @@ def test_availability_check_reports_status_when_all_fail(monkeypatch):
     assert len(checked) == 60                    # 上限 max(4×10, 60)
     assert "没有 IP 能通过可用性检查（检查 60 个" in str(exc.value)
     assert "HTTP 403 ×60" in str(exc.value)
+
+
+def test_download_all_fail_message_includes_status_counts(monkeypatch):
+    """下载测速全部失败时，错误信息汇总各候选的失败原因统计。"""
+    ips = [f"10.0.2.{i + 1}" for i in range(5)]
+    index = {ip: i for i, ip in enumerate(ips)}
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 0.0, "speed": 0.0}
+
+    def fake_ping(ip, port, times, timeout, stop, **kw):
+        return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 1.0, "speed": 0.0}
+
+    def fake_download(ip, url, seconds, stop, conns=1):
+        note = "HTTP 429" if index[ip] < 2 else "连接失败"
+        return {"speed": 0.0, "note": note, "stability": 1.0}
+
+    monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
+    monkeypatch.setattr(cfip, "sample_ips", lambda ranges, count, *a, **k: ips)
+    monkeypatch.setattr(cfip, "sample_second_round", lambda *a, **k: [])
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
+    monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
+    monkeypatch.setattr(cfip, "_download_speed_detail", fake_download)
+
+    import pytest
+    conf = _fake_check_conf(speed_test=True, test_url="", speed_count=3, results=2)
+    with pytest.raises(RuntimeError) as exc:
+        cfip.CfIpTester()._test(conf)
+    msg = str(exc.value)
+    assert "下载测速全部失败（检查 3 个：" in msg
+    assert "HTTP 429 ×2" in msg
+    assert "连接失败 ×1" in msg
+
+
+# ---------------- 快速测速 ----------------
+
+def test_sample_quick_ips_keeps_seeds_neighbors_and_prefix():
+    import ipaddress
+    import random
+    ranges = [ipaddress.ip_network("104.16.0.0/13")]
+    seeds = [{"ip": "104.16.1.5"}, {"ip": "104.17.2.9"}]
+    out = cfip.sample_quick_ips(seeds, ranges, budget=12,
+                                per_seed_neighbors=2, rng=random.Random(5))
+    assert len(out) == 12
+    assert len(set(out)) == 12
+    assert "104.16.1.5" in out and "104.17.2.9" in out       # 种子 IP 必须重测
+    n16 = [ip for ip in out if ip.startswith("104.16.1.") and ip != "104.16.1.5"]
+    n17 = [ip for ip in out if ip.startswith("104.17.2.") and ip != "104.17.2.9"]
+    assert len(n16) == 2 and len(n17) == 2                    # 每个种子 2 个同 /24 邻居
+    assert all(ip.startswith("104.16.") or ip.startswith("104.17.") for ip in out)
+
+
+def test_sample_quick_ips_default_budget_and_ranges():
+    import ipaddress
+    import random
+    ranges = [ipaddress.ip_network("10.0.0.0/16")]
+    seeds = [{"ip": "10.0.0.5"}, {"ip": "not-an-ip"}, {"ip": "8.8.8.8"}]
+    out = cfip.sample_quick_ips(seeds, ranges, rng=random.Random(1))
+    assert len(out) == 60 and len(set(out)) == 60             # 默认预算 max(1×6, 60)
+    assert "10.0.0.5" in out
+    assert all(ip.startswith("10.0.") for ip in out)
+    assert cfip.sample_quick_ips([], ranges) == []
+    assert cfip.sample_quick_ips([{"ip": "8.8.8.8"}], ranges) == []
+    # 小网段：预算超过可用地址时仍返回不重复的合法地址，不越界
+    tiny = [ipaddress.ip_network("10.0.0.0/24")]
+    out2 = cfip.sample_quick_ips([{"ip": "10.0.0.5"}], tiny, budget=10,
+                                 rng=random.Random(1))
+    assert len(out2) == 10 and len(set(out2)) == 10
+    assert all(ip.startswith("10.0.0.") for ip in out2)
+    # 显式预算不再被上限截断（如 count=500 → 预算 250）
+    out3 = cfip.sample_quick_ips([{"ip": "10.0.0.5"}], ranges, budget=250,
+                                 rng=random.Random(2))
+    assert len(out3) == 250 and len(set(out3)) == 250
+
+
+def test_quick_test_uses_half_count_budget_and_same_params(monkeypatch):
+    """快速测速采样总数 = 随机采样 IP 数量的一半，运行参数与普通测速一致。"""
+    ips = [f"10.0.5.{i}" for i in range(1, 6)]
+    got = {}
+
+    def fake_quick(seed_rows, ranges, budget=None, **kw):
+        got["budget"] = budget
+        return ips
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 20.0, "jitter": 0.0, "speed": 0.0}
+
+    def fake_ping(ip, port, times, timeout, stop, **kw):
+        return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
+                "avg_latency": 20.0, "jitter": 1.0, "speed": 0.0}
+
+    def fake_download(ip, url, seconds, stop, conns=1):
+        got.setdefault("seconds", []).append(seconds)
+        return {"speed": 5.0, "note": "", "stability": 1.0}
+
+    monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
+    monkeypatch.setattr(cfip, "sample_quick_ips", fake_quick)
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
+    monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
+    monkeypatch.setattr(cfip, "_download_speed_detail", fake_download)
+    conf = cfip.normalize_conf({
+        "count": 200, "speed_test": True, "test_url": "", "speed_count": 3,
+        "speed_seconds": 7, "results": 2,
+    })
+    conf["seed_results"] = [{"ip": "10.0.5.1"}]
+    rows = cfip.CfIpTester()._test(conf, quick=True)
+    assert got["budget"] == 100                       # count 200 的一半
+    assert len(rows) == 3                             # 下载候选数沿用 speed_count
+    assert got["seconds"] == [7, 7, 7]                # 单 IP 下载时长沿用 speed_seconds
+
+
+def test_quick_test_skips_full_sampling(monkeypatch):
+    """快速模式：跳过全量采样/二次采样，只测基于上次结果采样的 IP。"""
+    quick_ips = [f"10.0.4.{i}" for i in range(1, 6)]
+    called = {}
+
+    def fake_quick(seed_rows, ranges, **kw):
+        called["seeds"] = [r["ip"] for r in seed_rows]
+        called["budget"] = kw.get("budget")
+        return quick_ips
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 20.0, "jitter": 0.0, "speed": 0.0}
+
+    def fake_ping(ip, port, times, timeout, stop, **kw):
+        return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
+                "avg_latency": 20.0, "jitter": 1.0, "speed": 0.0}
+
+    def fail_full(*a, **k):
+        raise AssertionError("快速测速不应做全量采样/二次采样")
+
+    monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
+    monkeypatch.setattr(cfip, "sample_ips", fail_full)
+    monkeypatch.setattr(cfip, "sample_second_round", fail_full)
+    monkeypatch.setattr(cfip, "sample_quick_ips", fake_quick)
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
+    monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
+    conf = cfip.normalize_conf(
+        {"count": 120, "speed_test": False, "test_url": "", "results": 5})
+    conf["seed_results"] = [{"ip": "10.0.3.1"}, {"ip": "10.0.3.2"}]
+    rows = cfip.CfIpTester()._test(conf, quick=True)
+    assert called["seeds"] == ["10.0.3.1", "10.0.3.2"]
+    assert called["budget"] == 60
+    assert {r["ip"] for r in rows} == set(quick_ips)
+
+
+def test_quick_test_without_seeds_errors():
+    import pytest
+    conf = cfip.normalize_conf({"speed_test": False, "test_url": ""})
+    conf["seed_results"] = []
+    with pytest.raises(RuntimeError) as exc:
+        cfip.CfIpTester()._test(conf, quick=True)
+    assert "没有可用于快速测速的结果" in str(exc.value)

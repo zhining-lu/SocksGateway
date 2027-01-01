@@ -76,6 +76,7 @@ DEFAULT_CONFIG = {
         "best_ip": "",          # 最近一次测速的最佳 IP
         "last_update": None,    # 最近一次测速时间
         "last_results": [],     # 最近一次测速结果（供界面重启后展示）
+        "seed_results": [],     # 快速测速的种子池（完整测速重置；快速测速与旧种子合并保留）
     },
     "autostart": False,
     "start_minimized": False,

@@ -17,6 +17,10 @@
    直连候选 IP），统计 MB/s 与持续吞吐稳定性（0.5 秒分段速率的一致性）；
 6. 最终结果只按下载速度降序输出（同速再比丢包率/延迟/极差）。
 
+另提供「快速测速」：以上次测速结果（seed_results / last_results）为种子，加上每个种子
+同 /24 的邻居与同 /16 的随机采样（采样总数 = 随机采样 IP 数量的一半），跳过首轮全量
+采样与二次采样，其余运行参数与普通测速完全一致，快速复测出一份结果。
+
 纯函数（采样 / 过滤 / 排序 / 配置归一化与迁移）可单测；测速本体跑在后台线程。
 """
 from __future__ import annotations
@@ -61,6 +65,11 @@ DOWNLOAD_CONNS = 1
 SCREEN_THREADS = 40
 # 粗筛延迟放宽系数：首连耗时 ≤ max_latency × 该系数才进入精测（避免首次连接偏慢误杀好 IP）
 SCREEN_LATENCY_FACTOR = 1.5
+
+# 快速测速（基于上次测速结果采样，跳过首轮全量采样与二次采样；
+# 运行参数与普通测速保持一致，仅采样总数默认为随机采样 IP 数量的一半）
+QUICK_PER_SEED_NEIGHBORS = 2   # 每个结果 IP 在同 /24 采样的邻居数
+QUICK_MIN_COUNT = 60           # 未指定预算时的采样总数下限（兜底）
 
 # 旧版默认值 → 当前默认值的一次性迁移表：只升级「仍是旧默认值」的项，
 # 用户手动改过的值不动。
@@ -368,6 +377,122 @@ def sample_second_round(all_rows: list[dict], tested: set[str],
         seen.add(ip)
         out.append(ip)
         leftover -= 1
+    return out
+
+
+def sample_quick_ips(seed_rows: list[dict], ranges: list[ipaddress.IPv4Network],
+                     budget: int | None = None,
+                     per_seed_neighbors: int = QUICK_PER_SEED_NEIGHBORS,
+                     rng: random.Random | None = None) -> list[str]:
+    """基于上次测速结果采样一批 IP 供快速测速复测（跳过全量首轮/二次采样）。
+
+    采样构成：
+    1. 上次结果里的 IP（合法且在允许网段内）全部保留、必须重测；
+    2. 每个种子 IP 所在 /24 随机采 per_seed_neighbors 个未选过的邻居；
+    3. 剩余预算在种子 IP 所在的 /16（按种子数量加权）随机取 IP；
+    4. 仍不足时在全部允许网段按地址数加权随机补足。
+
+    仅本轮内部去重（不排除历史已测 IP），跳过网段的网络/广播地址；
+    快速测速调用时 budget = 随机采样 IP 数量的一半（至少保留全部种子），
+    未指定 budget 时兜底为 max(种子数×6, 60)。
+    """
+    rng = rng or random
+    if not ranges:
+        return []
+
+    def allowed(addr: ipaddress.IPv4Address) -> bool:
+        for net in ranges:
+            if addr not in net:
+                continue
+            if net.num_addresses > 2 and addr in (net.network_address, net.broadcast_address):
+                continue
+            return True
+        return False
+
+    seeds: list[str] = []
+    seen: set[str] = set()
+    for r in seed_rows or []:
+        ip = str((r or {}).get("ip") or "").strip()
+        if not ip or ip in seen:
+            continue
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if not allowed(addr):
+            continue
+        seen.add(ip)
+        seeds.append(ip)
+    if not seeds:
+        return []
+
+    if budget is None:
+        budget = max(len(seeds) * 6, QUICK_MIN_COUNT)
+    budget = max(len(seeds), int(budget))
+    out: list[str] = list(seeds)
+
+    # 同 /24 邻居：每个种子所在 /24 随机取 per_seed_neighbors 个
+    for seed in seeds:
+        if len(out) >= budget:
+            break
+        try:
+            n24 = ipaddress.IPv4Network(f"{seed}/24", strict=False)
+        except ValueError:
+            continue
+        base = int(n24.network_address)
+        hosts = list(range(1, 255))
+        rng.shuffle(hosts)
+        picked = 0
+        for off in hosts:
+            if len(out) >= budget or picked >= max(0, int(per_seed_neighbors)):
+                break
+            ip = str(ipaddress.IPv4Address(base + off))
+            if ip in seen or not allowed(ipaddress.IPv4Address(ip)):
+                continue
+            seen.add(ip)
+            out.append(ip)
+            picked += 1
+
+    # 剩余预算在种子所在 /16（按种子数量加权）随机取
+    prefix_counts: dict[str, int] = {}
+    for seed in seeds:
+        p = str(ipaddress.IPv4Network(f"{seed}/16", strict=False))
+        prefix_counts[p] = prefix_counts.get(p, 0) + 1
+    prefixes = list(prefix_counts)
+    weights = [prefix_counts[p] for p in prefixes]
+    attempts = 0
+    limit = max((budget - len(out)) * 40, 200)
+    while len(out) < budget and attempts < limit:
+        attempts += 1
+        p = rng.choices(prefixes, weights=weights, k=1)[0]
+        addr = ipaddress.IPv4Address(
+            int(ipaddress.IPv4Network(p).network_address) + rng.randrange(65536))
+        ip = str(addr)
+        if ip in seen or not allowed(addr):
+            continue
+        seen.add(ip)
+        out.append(ip)
+
+    # 仍不足：全部允许网段按地址数加权补足
+    spans: list[tuple[int, int]] = []
+    for net in ranges:
+        lo, hi = int(net.network_address), int(net.broadcast_address)
+        if net.num_addresses > 2:
+            lo += 1
+            hi -= 1
+        if lo <= hi:
+            spans.append((lo, hi))
+    sw = [hi - lo + 1 for lo, hi in spans]
+    attempts = 0
+    limit = max((budget - len(out)) * 50, 200)
+    while len(out) < budget and spans and attempts < limit:
+        attempts += 1
+        lo, hi = rng.choices(spans, weights=sw, k=1)[0]
+        ip = str(ipaddress.IPv4Address(lo + rng.randrange(hi - lo + 1)))
+        if ip in seen:
+            continue
+        seen.add(ip)
+        out.append(ip)
     return out
 
 
@@ -807,12 +932,12 @@ class CfIpTester:
     def stop(self) -> None:
         self._stop.set()
 
-    def start(self, conf: dict, on_done=None) -> None:
+    def start(self, conf: dict, on_done=None, quick: bool = False) -> None:
         if self.running():
             return
         self._stop.clear()
         self._thread = threading.Thread(
-            target=self._run, args=(conf, on_done), name="cfip-tester", daemon=True)
+            target=self._run, args=(conf, on_done, quick), name="cfip-tester", daemon=True)
         self._thread.start()
 
     def _set(self, **kw) -> None:
@@ -879,9 +1004,9 @@ class CfIpTester:
         return precise + dead
 
     # ---- 流程 ----
-    def _run(self, conf: dict, on_done) -> None:
+    def _run(self, conf: dict, on_done, quick: bool = False) -> None:
         try:
-            results = self._test(conf)
+            results = self._test(conf, quick=quick)
             rows = rank_results(results, conf["results"])
             with self._lock:
                 self._state.update(stage="done", results=rows,
@@ -895,41 +1020,57 @@ class CfIpTester:
         except Exception as e:  # noqa: BLE001
             self._set(stage="error", message=f"测速失败：{e}")
 
-    def _test(self, conf: dict) -> list[dict]:
+    def _test(self, conf: dict, quick: bool = False) -> list[dict]:
         ranges = load_ranges(conf["ip_file"])
-        ips = sample_ips(ranges, conf["count"])
-        if not ips:
-            raise RuntimeError("没有可测速的 IP")
         timeout = ping_timeout(conf["max_latency"])
         max_jitter = conf.get("max_jitter", 0)
 
-        # ---- 延迟测速（两阶段：高并发粗筛 → 低并发精测）----
-        all_rows: list[dict] = self._measure_latency(
-            ips, conf, timeout, max_jitter, "首轮")
-
-        # ---- 过滤 ----
-        rows = filter_results(all_rows, conf["max_latency"], conf["min_latency"],
-                              max_jitter)
         # 延迟结果优先按丢包率升序，再按延迟 + 极差升序
         def lat_key(r: dict):
             return (r.get("loss_rate", 0), r["avg_latency"], r.get("jitter", 0))
 
-        rows.sort(key=lat_key)
+        if quick:
+            # ---- 快速测速：基于上次测速结果采样，跳过首轮全量采样与二次采样 ----
+            seeds = conf.get("seed_results") or []
+            ips = sample_quick_ips(seeds, ranges,
+                                   budget=max(1, int(conf["count"]) // 2))
+            if not ips:
+                raise RuntimeError("没有可用于快速测速的结果，请先完成一次完整测速")
+            self._set(stage="latency", tested=0, total=len(ips),
+                      message=f"快速采样：基于上次结果生成 {len(ips)} 个 IP")
+            all_rows: list[dict] = self._measure_latency(
+                ips, conf, timeout, max_jitter, "快速测速")
+            rows = filter_results(all_rows, conf["max_latency"], conf["min_latency"],
+                                  max_jitter)
+            rows.sort(key=lat_key)
+        else:
+            ips = sample_ips(ranges, conf["count"])
+            if not ips:
+                raise RuntimeError("没有可测速的 IP")
 
-        # ---- 二次采样测速 ----
-        # 按首轮各 /16 前缀的表现加权，取表现最好的几个 /16 再随机采样一批
-        # 未测过的 /24 补测（总数量 = count），不碰首轮任何已测 IP 的同 /24 网段；
-        # 合格结果合并后按丢包率优先重新排序。
-        extra_ips = sample_second_round(all_rows, set(ips), ranges,
-                                        conf["count"], conf["max_latency"])
-        if extra_ips:
-            extra_rows = self._measure_latency(
-                extra_ips, conf, timeout, max_jitter, "二次采样")
-            extra_rows = filter_results(extra_rows, conf["max_latency"],
-                                        conf["min_latency"], max_jitter)
-            if extra_rows:
-                rows.extend(extra_rows)
-                rows.sort(key=lat_key)
+            # ---- 延迟测速（两阶段：高并发粗筛 → 低并发精测）----
+            all_rows = self._measure_latency(
+                ips, conf, timeout, max_jitter, "首轮")
+
+            # ---- 过滤 ----
+            rows = filter_results(all_rows, conf["max_latency"], conf["min_latency"],
+                                  max_jitter)
+            rows.sort(key=lat_key)
+
+            # ---- 二次采样测速 ----
+            # 按首轮各 /16 前缀的表现加权，取表现最好的几个 /16 再随机采样一批
+            # 未测过的 /24 补测（总数量 = count），不碰首轮任何已测 IP 的同 /24 网段；
+            # 合格结果合并后按丢包率优先重新排序。
+            extra_ips = sample_second_round(all_rows, set(ips), ranges,
+                                            conf["count"], conf["max_latency"])
+            if extra_ips:
+                extra_rows = self._measure_latency(
+                    extra_ips, conf, timeout, max_jitter, "二次采样")
+                extra_rows = filter_results(extra_rows, conf["max_latency"],
+                                            conf["min_latency"], max_jitter)
+                if extra_rows:
+                    rows.extend(extra_rows)
+                    rows.sort(key=lat_key)
         if not rows:
             raise RuntimeError(
                 "没有 IP 通过过滤（可放宽延迟或波动上限后重试）")
@@ -1014,8 +1155,18 @@ class CfIpTester:
             if self._stop.is_set():
                 raise RuntimeError("已停止")
             if not any(r["speed"] > 0 for r in candidates):
+                # 全部失败时汇总各候选的失败原因（HTTP 状态码 / 连接失败 / 空响应等），
+                # 便于直接判断是测速网址被限流（如 HTTP 429）还是网络不通
+                fail_counts: dict[str, int] = {}
+                for r in candidates:
+                    note = r.get("speed_note") or "速度过低"
+                    fail_counts[note] = fail_counts.get(note, 0) + 1
+                parts = [f"{k} ×{v}"
+                         for k, v in sorted(fail_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
                 raise RuntimeError(
-                    "下载测速全部失败（请检查测速网址能否正常访问并返回 200）")
+                    f"下载测速全部失败（检查 {len(candidates)} 个"
+                    + (f"：{'、'.join(parts)}" if parts else "")
+                    + "；请检查测速网址能否正常访问并返回 200）")
             # 延迟阶段已做多轮采样与波动过滤，下载测速本身是真实流量，
             # 这里只保留下载成功的候选。
             rows = [r for r in candidates if r["speed"] > 0]

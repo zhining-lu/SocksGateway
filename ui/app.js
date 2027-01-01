@@ -256,6 +256,24 @@
     $("#cfip-best").textContent = cf.best_ip || "—";
     $("#cfip-last").textContent = cf.last_update || "尚未测速";
     renderCfipResults(cf.last_results || []);
+    updateCfipQuickBtn();
+  }
+
+  function cfipSeedCount() {
+    const cf = C.cfip || {};
+    if (cf.seed_results && cf.seed_results.length) return cf.seed_results.length;
+    return (cf.last_results || []).length;
+  }
+
+  function updateCfipQuickBtn() {
+    const btn = $("#btn-cfip-quick");
+    if (!btn) return;
+    const active = ["latency", "speed", "check"].includes(cfipStage);
+    const hasSeeds = cfipSeedCount() > 0;
+    btn.disabled = active || !hasSeeds;
+    btn.title = hasSeeds
+      ? "基于上次测速结果采样少量 IP 快速复测（约 30~60 秒）"
+      : "请先完成一次完整测速";
   }
 
   function renderCfipResults(rows) {
@@ -319,6 +337,7 @@
     if (cfipStage === "idle") { $("#cfip-progress").hidden = true; }
     $("#btn-cfip-start").disabled = active;
     $("#btn-cfip-stop").disabled = !active;
+    updateCfipQuickBtn();
     const stageEl = $("#cfip-stage");
     stageEl.textContent = CFIP_STAGE_TEXT[cfipStage] || "—";
     stageEl.className = cfipStage === "error" ? "err" : "";
@@ -432,6 +451,21 @@
       if (r.ok) {
         cfipStage = "latency";
         applyCfipState({ stage: "latency", tested: 0, total: C.cfip.count || 500 });
+      } else {
+        updateCfipQuickBtn();
+      }
+    });
+    $("#btn-cfip-quick").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      const r = await call("cfip_quick_start");
+      toast(r.message, r.ok ? "ok" : "err");
+      if (r.ok) {
+        cfipStage = "latency";
+        const est = Math.max(cfipSeedCount(), Math.floor((C.cfip.count || 500) / 2));
+        applyCfipState({ stage: "latency", tested: 0, total: est });
+      } else {
+        updateCfipQuickBtn();
       }
     });
     $("#btn-cfip-stop").addEventListener("click", async () => {

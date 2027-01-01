@@ -120,6 +120,7 @@ class Api:
         self.cfg = core.cfg
         self.gateway = core.gateway
         self.cfip_tester = cfipmod.CfIpTester()
+        self._cfip_quick = False          # 当前/最近一次测速是否为快速测速
         self.window = None
         # 旧配置迁移：已保存的测速地址若命中风控（≥100MB）或为空，启动时就地修正并落盘，
         # 而不是等点了「开始测速」才由 normalize_conf 降级——否则界面一直显示旧值。
@@ -494,13 +495,46 @@ class Api:
         u = urllib.parse.urlsplit(conf["speed_url"])
         if conf["speed_test"] and (u.scheme not in ("http", "https") or not u.hostname):
             return {"ok": False, "message": "下载测速地址不合法（需要 http/https 完整网址）"}
+        self._cfip_quick = False
         self.cfip_tester.start(conf, on_done=self._cfip_on_done)
         log_event(f"CF IP 测速开始（{conf['count']} 个 IP，端口 {conf['port']}）")
         return {"ok": True, "message": "已开始 CF IP 测速"}
 
+    def cfip_quick_start(self):
+        """快速测速：基于上次测速结果采样少量 IP 复测（不修改已保存的测速配置）。"""
+        if self.cfip_tester.running():
+            return {"ok": False, "message": "测速正在进行中"}
+        conf = cfipmod.normalize_conf(self.cfg.get("cfip") or {})
+        cf = self.cfg.get("cfip") or {}
+        seeds = cf.get("seed_results") or cf.get("last_results") or []
+        if not seeds:
+            return {"ok": False, "message": "还没有测速结果，请先完成一次完整测速"}
+        qconf = dict(conf)
+        qconf["seed_results"] = seeds
+        u = urllib.parse.urlsplit(qconf["speed_url"])
+        if qconf["speed_test"] and (u.scheme not in ("http", "https") or not u.hostname):
+            return {"ok": False, "message": "下载测速地址不合法（需要 http/https 完整网址）"}
+        self._cfip_quick = True
+        self.cfip_tester.start(qconf, on_done=self._cfip_on_done, quick=True)
+        log_event(f"CF IP 快速测速开始（基于 {len(seeds)} 条历史结果采样）")
+        return {"ok": True, "message": "已开始快速测速"}
+
     def _cfip_on_done(self, results: list):
-        """测速完成：把结果与最佳 IP 存进配置，重启后界面仍能看到。"""
+        """测速完成：把结果与最佳 IP 存进配置，重启后界面仍能看到。
+
+        快速测速只覆盖少量 IP，结果与旧种子合并去重后存入 seed_results（避免种子池
+        越测越小）；完整测速直接用本次结果重置种子池。
+        """
         cf = self.cfg.setdefault("cfip", {})
+        if self._cfip_quick:
+            merged: dict[str, dict] = {}
+            for r in list(results) + list(cf.get("seed_results") or cf.get("last_results") or []):
+                ip = r.get("ip") if isinstance(r, dict) else ""
+                if ip and ip not in merged:
+                    merged[ip] = r
+            cf["seed_results"] = list(merged.values())[:100]
+        else:
+            cf["seed_results"] = list(results)[:100]
         cf["last_results"] = results[:100]
         cf["best_ip"] = results[0]["ip"] if results else ""
         cf["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
