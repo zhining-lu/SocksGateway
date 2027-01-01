@@ -644,6 +644,14 @@ def test_download_all_fail_message_includes_status_counts(monkeypatch):
 
 # ---------------- 快速测速 ----------------
 
+def test_ips_from_results_keeps_order_and_dedup():
+    rows = [{"ip": "104.16.1.5"}, {"ip": "104.16.1.5"}, {"ip": " bad "},
+            {"ip": "104.17.2.9"}, {}, {"ip": "not-an-ip"}, {"ip": "104.18.3.1"}]
+    assert cfip.ips_from_results(rows) == ["104.16.1.5", "104.17.2.9", "104.18.3.1"]
+    assert cfip.ips_from_results([]) == []
+    assert cfip.ips_from_results(None) == []
+
+
 def test_sample_quick_ips_keeps_seeds_neighbors_and_prefix():
     import ipaddress
     import random

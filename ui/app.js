@@ -266,14 +266,22 @@
   }
 
   function updateCfipQuickBtn() {
-    const btn = $("#btn-cfip-quick");
-    if (!btn) return;
     const active = ["latency", "speed", "check"].includes(cfipStage);
     const hasSeeds = cfipSeedCount() > 0;
-    btn.disabled = active || !hasSeeds;
-    btn.title = hasSeeds
-      ? "基于上次测速结果采样少量 IP 快速复测（约 30~60 秒）"
-      : "请先完成一次完整测速";
+    const btn = $("#btn-cfip-quick");
+    if (btn) {
+      btn.disabled = active || !hasSeeds;
+      btn.title = hasSeeds
+        ? "基于上次测速结果采样少量 IP 快速复测（约 30~60 秒）"
+        : "请先完成一次完整测速";
+    }
+    const rt = $("#btn-cfip-retest");
+    if (rt) {
+      rt.disabled = active || !hasSeeds;
+      rt.title = hasSeeds
+        ? `对结果里的 ${cfipSeedCount()} 个 IP 按原顺序复测，只更新数据、不重排不淘汰`
+        : "请先完成一次完整测速";
+    }
   }
 
   function renderCfipResults(rows) {
@@ -471,6 +479,18 @@
     $("#btn-cfip-stop").addEventListener("click", async () => {
       const r = await call("cfip_stop");
       toast(r.message, r.ok ? "ok" : "err");
+    });
+    $("#btn-cfip-retest").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      const r = await call("cfip_retest_start");
+      toast(r.message, r.ok ? "ok" : "err");
+      if (r.ok) {
+        cfipStage = "latency";
+        applyCfipState({ stage: "latency", tested: 0, total: Math.max(cfipSeedCount(), 1) });
+      } else {
+        updateCfipQuickBtn();
+      }
     });
     $("#btn-cfip-save").addEventListener("click", async (e) => {
       const btn = e.target;

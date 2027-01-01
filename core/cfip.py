@@ -21,6 +21,9 @@
 同 /24 的邻居与同 /16 的随机采样（采样总数 = 随机采样 IP 数量的一半），跳过首轮全量
 采样与二次采样，其余运行参数与普通测速完全一致，快速复测出一份结果。
 
+另提供「结果 IP 重测」：只对测速结果表里的全部 IP（去重后的合法 IPv4）再测一轮，
+不额外采样任何新 IP，其余流程（过滤、可用性检查、下载测速）与普通测速一致。
+
 纯函数（采样 / 过滤 / 排序 / 配置归一化与迁移）可单测；测速本体跑在后台线程。
 """
 from __future__ import annotations
@@ -499,6 +502,23 @@ def sample_quick_ips(seed_rows: list[dict], ranges: list[ipaddress.IPv4Network],
     return out
 
 
+def ips_from_results(rows: list[dict]) -> list[str]:
+    """从测速结果行里取出全部合法且去重后的 IPv4（保持原顺序），供结果重测使用。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for r in rows or []:
+        ip = str((r or {}).get("ip") or "").strip()
+        if not ip or ip in seen:
+            continue
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        seen.add(ip)
+        out.append(ip)
+    return out
+
+
 # ---------------- 结果过滤与排序 ----------------
 
 def filter_results(rows: list[dict], max_latency: int, min_latency: int,
@@ -935,12 +955,13 @@ class CfIpTester:
     def stop(self) -> None:
         self._stop.set()
 
-    def start(self, conf: dict, on_done=None, quick: bool = False) -> None:
+    def start(self, conf: dict, on_done=None, quick: bool = False,
+              retest: bool = False) -> None:
         if self.running():
             return
         self._stop.clear()
         self._thread = threading.Thread(
-            target=self._run, args=(conf, on_done, quick), name="cfip-tester", daemon=True)
+            target=self._run, args=(conf, on_done, quick, retest), name="cfip-tester", daemon=True)
         self._thread.start()
 
     def _set(self, **kw) -> None:
@@ -1007,14 +1028,24 @@ class CfIpTester:
         return precise + dead
 
     # ---- 流程 ----
-    def _run(self, conf: dict, on_done, quick: bool = False) -> None:
+    def _run(self, conf: dict, on_done, quick: bool = False,
+             retest: bool = False) -> None:
         try:
-            results = self._test(conf, quick=quick)
-            rows = rank_results(results, conf["results"])
-            with self._lock:
-                self._state.update(stage="done", results=rows,
-                                   best_ip=rows[0]["ip"] if rows else "",
-                                   message=f"测速完成，共 {len(results)} 个 IP 通过筛选")
+            if retest:
+                # 结果 IP 重测：原顺序只更新数据，不走排名/淘汰流程
+                rows = self._retest(conf)
+                with self._lock:
+                    self._state.update(
+                        stage="done", results=rows,
+                        best_ip=rows[0]["ip"] if rows else "",
+                        message=f"结果重测完成，已按原顺序更新 {len(rows)} 个 IP 的测速数据")
+            else:
+                results = self._test(conf, quick=quick)
+                rows = rank_results(results, conf["results"])
+                with self._lock:
+                    self._state.update(stage="done", results=rows,
+                                       best_ip=rows[0]["ip"] if rows else "",
+                                       message=f"测速完成，共 {len(results)} 个 IP 通过筛选")
             if on_done:
                 try:
                     on_done(rows)
@@ -1022,6 +1053,76 @@ class CfIpTester:
                     pass
         except Exception as e:  # noqa: BLE001
             self._set(stage="error", message=f"测速失败：{e}")
+
+    def _retest(self, conf: dict) -> list[dict]:
+        """结果 IP 重测：对结果表里的全部 IP 按原顺序复测，只更新数据。
+
+        与普通测速的区别：
+        - 不重新采样、不做二次采样，只测结果里已有的 IP；
+        - 不按延迟/波动上限过滤淘汰，每个 IP 都保留在原位置；
+        - 不做下载候选排名，只把延迟、可用性、下载速度等数据原位刷新。
+        """
+        base = conf.get("seed_results") or []
+        ips = ips_from_results(base)
+        if not ips:
+            raise RuntimeError("没有可重测的结果 IP，请先完成一次完整测速")
+        timeout = ping_timeout(conf["max_latency"])
+        max_jitter = conf.get("max_jitter", 0)
+        by_ip = {r.get("ip"): r for r in base if isinstance(r, dict) and r.get("ip")}
+        rows = [dict(by_ip[ip]) for ip in ips]           # 原顺序副本
+
+        # ---- 延迟重测（粗筛 + 精测，口径与普通测速一致）----
+        measured = {r["ip"]: r for r in self._measure_latency(
+            ips, conf, timeout, max_jitter, "结果重测")}
+        for r in rows:
+            m = measured.get(r["ip"])
+            if not m:
+                continue
+            r["loss_rate"] = m.get("loss_rate", 0)
+            r["avg_latency"] = m.get("avg_latency", 0)
+            r["jitter"] = m.get("jitter", 0)
+
+        # ---- 可用性检查（配置了网址才检查）----
+        test_url = conf.get("test_url") or ""
+        if test_url:
+            self._set(stage="check", tested=0, total=len(rows),
+                      message=f"结果重测可用性检查：{test_url}")
+            checked = self._run_pool(
+                rows, min(8, len(rows)),
+                lambda r: (r["ip"], _check_url(r["ip"], test_url, 8, self._stop)),
+                lambda done: self._set(tested=done))
+            if self._stop.is_set():
+                raise RuntimeError("已停止")
+            status = dict(checked)
+            for r in rows:
+                st = status.get(r["ip"], 0)
+                r["check_status"] = st
+                r["available"] = 200 <= st < 400
+
+        # ---- 下载测速（开启时逐个复测；可用性检查没过的沿用旧速度数据）----
+        if conf["speed_test"]:
+            targets = [r for r in rows if not test_url or r.get("available")]
+            self._set(stage="speed", speed_done=0, speed_total=len(targets), message="")
+            for i, r in enumerate(targets, 1):
+                if self._stop.is_set():
+                    break
+                self._set(message=f"正在测速 {r['ip']}")
+                try:
+                    detail = _download_speed_detail(
+                        r["ip"], conf["speed_url"], conf["speed_seconds"],
+                        self._stop, DOWNLOAD_CONNS)
+                    r["speed"] = detail["speed"]
+                    r["speed_stability"] = detail["stability"]
+                    if detail["note"]:
+                        r["speed_note"] = detail["note"]
+                except OSError:
+                    r["speed"] = 0.0
+                    r["speed_stability"] = 1.0
+                    r["speed_note"] = "连接失败"
+                self._set(speed_done=i)
+            if self._stop.is_set():
+                raise RuntimeError("已停止")
+        return rows
 
     def _test(self, conf: dict, quick: bool = False) -> list[dict]:
         ranges = load_ranges(conf["ip_file"])

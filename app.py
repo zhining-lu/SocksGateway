@@ -518,6 +518,29 @@ class Api:
         log_event(f"CF IP 快速测速开始（基于 {len(seeds)} 条历史结果采样）")
         return {"ok": True, "message": "已开始快速测速"}
 
+    def cfip_retest_start(self):
+        """结果 IP 重测：对测速结果里的全部 IP 按原顺序复测一轮。
+
+        只更新测试数据（延迟/丢包/波动/可用性/下载速度），不重新采样、
+        不重排位置、不淘汰 IP；结果沿用快速测速的合并落库逻辑，种子池不缩小。
+        """
+        if self.cfip_tester.running():
+            return {"ok": False, "message": "测速正在进行中"}
+        conf = cfipmod.normalize_conf(self.cfg.get("cfip") or {})
+        cf = self.cfg.get("cfip") or {}
+        seeds = cf.get("last_results") or cf.get("seed_results") or []
+        if not seeds:
+            return {"ok": False, "message": "还没有测速结果，请先完成一次完整测速"}
+        err = cfipmod.validate_start_conf(conf)
+        if err:
+            return {"ok": False, "message": err}
+        rconf = dict(conf)
+        rconf["seed_results"] = seeds
+        self._cfip_quick = True   # 重测不缩小种子池，落库走快速测速的合并逻辑
+        self.cfip_tester.start(rconf, on_done=self._cfip_on_done, retest=True)
+        log_event(f"CF IP 结果重测开始（{len(seeds)} 个结果 IP，原顺序复测）")
+        return {"ok": True, "message": "已开始结果 IP 重测"}
+
     def _cfip_on_done(self, results: list):
         """测速完成：把结果与最佳 IP 存进配置，重启后界面仍能看到。
 
