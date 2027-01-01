@@ -3,8 +3,10 @@
 流程与 cfst 一致：
 1. 从 Cloudflare 官方网段（或用户指定的 ip.txt）做首轮采样：按网段大小加权
    随机采样（大网段概率高，近似 cfst），跳过网络/广播地址；
-2. TCP 连接测延迟：对每个 IP 先预热一次，再连测 N 次（默认 443 端口），
-   统计平均延迟、丢包率与延迟波动；预热和重试都连不上的 IP 提前放弃，省时间；
+2. TCP 连接测延迟（两阶段）：先高并发对全部 IP 只连 1 次做粗筛（连不上或首连
+   明显超过延迟上限的直接淘汰），再对通过粗筛的 IP 在低并发下预热一次并连测 N 次
+   （默认 443 端口），统计平均延迟、丢包率与延迟波动；精测中途已确定不可能通过
+   过滤的（平均延迟或极差必然超限、连续超时）提前放弃，省掉剩余次数的等待；
 3. 按延迟上限 / 下限、波动上限过滤，结果优先按丢包率升序、再按延迟+波动排序；
    二次采样：按首轮表现给各 /16 前缀打分，对表现最好的几个 /16 再随机采样
    一批未测过的 /24（总数 = 随机采样 IP 数量，避开首轮已测 /24）补测一轮延迟；
@@ -53,6 +55,12 @@ DEFAULT_CONF = {
 
 # 下载测速时每个 IP 同时发起的连接数（固定内置为 1：单连接逐 IP 串行测速）
 DOWNLOAD_CONNS = 1
+
+# 延迟粗筛并发数：全部 IP 先只连 1 次判活（粗筛数值不参与最终统计，
+# 不受「低并发避免路由器排队测高延迟」的限制，并发可以高一些）
+SCREEN_THREADS = 40
+# 粗筛延迟放宽系数：首连耗时 ≤ max_latency × 该系数才进入精测（避免首次连接偏慢误杀好 IP）
+SCREEN_LATENCY_FACTOR = 1.5
 
 # 旧版默认值 → 当前默认值的一次性迁移表：只升级「仍是旧默认值」的项，
 # 用户手动改过的值不动。
@@ -425,7 +433,8 @@ def _connect_once(ip: str, port: int, timeout: float) -> float | None:
 
 
 def _tcp_ping(ip: str, port: int, times: int, timeout: float,
-              stop: threading.Event, warmup: bool = True) -> dict:
+              stop: threading.Event, warmup: bool = True,
+              max_latency: float = 0.0, max_jitter: float = 0.0) -> dict:
     """对单个 IP 连测 times 次 TCP 连接，返回延迟/丢包/波动统计。
 
     warmup=True 时先做一次不计入统计的预连接：cfst 文档指出开机后首次
@@ -434,6 +443,13 @@ def _tcp_ping(ip: str, port: int, times: int, timeout: float,
     省掉剩余次数 × timeout 的无效等待。
     波动（jitter）取成功样本的最大值 - 最小值，是稳定性的关键指标：
     平均值低但抖动大的 IP 往往时快时慢。
+
+    早停（传入 max_latency / max_jitter 时生效，不改变过滤结果）：
+    - 连续 2 次连接超时且一个成功样本都没有 → 判定不可达，直接放弃；
+    - 已收样本之和 > max_latency × times：即使剩余样本全是 0ms，平均延迟也必然
+      超过上限，继续测只会被过滤，立即放弃；
+    - 已收样本极差 > max_jitter：极差只会随样本增多而变大，必然被波动上限淘汰。
+    这样「连得上但明显不达标」的 IP 不用再耗满全部次数。
     """
     sent = received = 0
     samples: list[float] = []
@@ -453,12 +469,38 @@ def _tcp_ping(ip: str, port: int, times: int, timeout: float,
         if lat is not None:
             received += 1
             samples.append(lat)
+        if received == 0 and sent >= 2:
+            break                                   # 连续超时，判不可达
+        if samples and max_latency > 0 and sum(samples) > max_latency * times:
+            break                                   # 平均延迟必然超上限
+        if len(samples) >= 2 and max_jitter > 0 \
+                and max(samples) - min(samples) > max_jitter:
+            break                                   # 极差必然超波动上限
     avg = sum(samples) / received if received else 0.0
     jitter = (max(samples) - min(samples)) if len(samples) >= 2 else 0.0
     loss = (sent - received) / sent if sent else 1.0
     return {"ip": ip, "sent": sent, "received": received,
             "loss_rate": loss, "avg_latency": round(avg, 2),
             "jitter": round(jitter, 2), "speed": 0.0}
+
+
+def _tcp_screen(ip: str, port: int, timeout: float, stop: threading.Event,
+                max_latency: float = 0.0) -> dict:
+    """延迟粗筛：只做 1 次 TCP 连接判活 + 明显超限淘汰，不产出最终数值。
+
+    - 连不上（超时/拒绝）：直接判死（avg_latency=0），不再进入精测；
+    - 首连耗时 > max_latency × SCREEN_LATENCY_FACTOR：淘汰（阈值故意放宽，
+      避免首次连接偏慢误杀好 IP，最终过滤仍按精测值与原阈值）；
+    - 其余 IP 进入精测阶段，由 _tcp_ping 在低并发下测满 test_times 次。
+    返回结构与 _tcp_ping 一致，方便和精测结果合并。
+    """
+    lat = None if stop.is_set() else _connect_once(ip, port, timeout)
+    limit = float(max_latency) * SCREEN_LATENCY_FACTOR if max_latency and max_latency > 0 else 0.0
+    if lat is None or (limit > 0 and lat > limit):
+        return {"ip": ip, "sent": 1, "received": 0, "loss_rate": 1.0,
+                "avg_latency": 0.0, "jitter": 0.0, "speed": 0.0}
+    return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+            "avg_latency": round(lat, 2), "jitter": 0.0, "speed": 0.0}
 
 
 def _build_request(url: str) -> tuple[bool, str, int, bytes]:
@@ -798,6 +840,44 @@ class CfIpTester:
             pool.shutdown(wait=True, cancel_futures=True)
         return out
 
+    # ---- 延迟测速（两阶段：粗筛 → 精测）----
+    def _measure_latency(self, ips: list[str], conf: dict, timeout: float,
+                         max_jitter: float, label: str) -> list[dict]:
+        """先高并发单次连接粗筛，再对通过者按配置并发测满次数（带早停）。
+
+        粗筛只判活 + 淘汰首连就明显超限的 IP，不产出最终数值；通过粗筛的 IP
+        才进入精测，延迟/丢包/极差都在低并发下测满 test_times 次得到。
+        返回结构与原先单阶段测速一致（未通过粗筛的 IP 以 avg_latency=0 占位）。
+        """
+        if not ips:
+            return []
+        workers = min(SCREEN_THREADS, len(ips))
+        self._set(stage="latency", tested=0, total=len(ips),
+                  message=f"{label}延迟粗筛：{len(ips)} 个 IP 单次连接判活（并发 {workers}）")
+        screened = self._run_pool(
+            ips, workers,
+            lambda ip: _tcp_screen(ip, conf["port"], timeout, self._stop,
+                                   conf["max_latency"]),
+            lambda done: self._set(tested=done))
+        if self._stop.is_set():
+            raise RuntimeError("已停止")
+        passed = [r["ip"] for r in screened if r.get("avg_latency", 0) > 0]
+        dead = [r for r in screened if r.get("avg_latency", 0) <= 0]
+        if not passed:
+            return screened
+        self._set(stage="latency", tested=0, total=len(passed),
+                  message=f"{label}延迟精测：{len(passed)}/{len(ips)} 个通过粗筛，"
+                          f"每个测 {conf['test_times']} 次（并发 {conf['threads']}）")
+        precise = self._run_pool(
+            passed, conf["threads"],
+            lambda ip: _tcp_ping(ip, conf["port"], conf["test_times"], timeout,
+                                 self._stop, max_latency=conf["max_latency"],
+                                 max_jitter=max_jitter),
+            lambda done: self._set(tested=done))
+        if self._stop.is_set():
+            raise RuntimeError("已停止")
+        return precise + dead
+
     # ---- 流程 ----
     def _run(self, conf: dict, on_done) -> None:
         try:
@@ -823,15 +903,9 @@ class CfIpTester:
         timeout = ping_timeout(conf["max_latency"])
         max_jitter = conf.get("max_jitter", 0)
 
-        # ---- 延迟测速 ----
-        self._set(stage="latency", tested=0, total=len(ips), message="")
-        all_rows: list[dict] = self._run_pool(
-            ips, conf["threads"],
-            lambda ip: _tcp_ping(ip, conf["port"], conf["test_times"],
-                                 timeout, self._stop),
-            lambda done: self._set(tested=done))
-        if self._stop.is_set():
-            raise RuntimeError("已停止")
+        # ---- 延迟测速（两阶段：高并发粗筛 → 低并发精测）----
+        all_rows: list[dict] = self._measure_latency(
+            ips, conf, timeout, max_jitter, "首轮")
 
         # ---- 过滤 ----
         rows = filter_results(all_rows, conf["max_latency"], conf["min_latency"],
@@ -849,15 +923,8 @@ class CfIpTester:
         extra_ips = sample_second_round(all_rows, set(ips), ranges,
                                         conf["count"], conf["max_latency"])
         if extra_ips:
-            self._set(stage="latency", tested=0, total=len(extra_ips),
-                      message=f"按首轮表现对重点 /16 网段做二次采样测速（{len(extra_ips)} 个）")
-            extra_rows = self._run_pool(
-                extra_ips, conf["threads"],
-                lambda ip: _tcp_ping(ip, conf["port"], conf["test_times"],
-                                     timeout, self._stop),
-                lambda done: self._set(tested=done))
-            if self._stop.is_set():
-                raise RuntimeError("已停止")
+            extra_rows = self._measure_latency(
+                extra_ips, conf, timeout, max_jitter, "二次采样")
             extra_rows = filter_results(extra_rows, conf["max_latency"],
                                         conf["min_latency"], max_jitter)
             if extra_rows:

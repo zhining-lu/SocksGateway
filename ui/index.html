@@ -455,12 +455,12 @@
               <div class="field">
                 <label>延迟测速并发数</label>
                 <input type="number" id="f-cfip-threads" min="1" max="500">
-                <p class="hint">仅用于延迟测速的 TCP 连接并发，默认 10。并发太高会让弱路由器/光猫排队，反而把延迟和抖动测高；下载测速按 IP 串行（一次只测 1 个 IP），每个 IP 固定用 1 条连接下载。</p>
+                <p class="hint">仅用于延迟精测阶段的 TCP 连接并发，默认 10。并发太高会让弱路由器/光猫排队，反而把延迟和抖动测高；进入精测前会先以 40 并发做一轮单次连接粗筛（只判活、不产出最终数值），所以这里保持低并发不影响速度。下载测速按 IP 串行（一次只测 1 个 IP），每个 IP 固定用 1 条连接下载。</p>
               </div>
               <div class="field">
                 <label>每个 IP 延迟测速次数</label>
                 <input type="number" id="f-cfip-times" min="1" max="50">
-                <p class="hint">对每个 IP 做 TCP 连接测延迟的次数，取平均延迟并统计丢包/波动，默认 10（另有 1 次不计分的预热连接）。</p>
+                <p class="hint">对通过粗筛的每个 IP 做 TCP 连接测延迟的次数，取平均延迟并统计丢包/波动，默认 10（另有 1 次不计分的预热连接）。中途已确定不可能达标的 IP（平均延迟或极差必然超限、连续超时）会提前放弃，不再测满。</p>
               </div>
               <div class="field">
                 <label>平均延迟下限（ms）</label>

@@ -335,6 +335,90 @@ def test_tcp_ping_local_listener_and_closed_port():
     assert time.monotonic() - t0 < 3.0      # 预热+1 次重试后放弃，不再跑满 4 次
 
 
+def test_tcp_ping_early_abort_over_limits(monkeypatch):
+    """精测早停：平均延迟/极差必然超限时提前放弃，达标 IP 仍测满全部次数。"""
+    stop = threading.Event()
+    calls = []
+
+    def slow(ip, port, timeout):
+        calls.append(ip)
+        return 300.0
+
+    monkeypatch.setattr(cfip, "_connect_once", slow)
+    row = cfip._tcp_ping("1.2.3.4", 443, 10, 1.0, stop, warmup=True,
+                         max_latency=200, max_jitter=0)
+    # 预热 1 次 + 7 个样本（7×300=2100 > 200×10）后触发「必然超上限」早停
+    assert row["avg_latency"] > 200
+    assert row["sent"] == 7
+    assert len(calls) == 8
+
+    # 极差早停：20ms 与 300ms 两个样本极差 280 > 100，第 2 个样本后立即放弃
+    seq = [20.0, 300.0, 20.0, 20.0]
+
+    def flaky(ip, port, timeout):
+        return seq.pop(0) if seq else 20.0
+
+    monkeypatch.setattr(cfip, "_connect_once", flaky)
+    row2 = cfip._tcp_ping("1.2.3.4", 443, 10, 1.0, stop, warmup=True,
+                          max_latency=200, max_jitter=100)
+    assert row2["sent"] == 2
+    assert row2["jitter"] == 280.0
+
+    # 达标的 IP 不受早停影响，仍然测满 10 次
+    monkeypatch.setattr(cfip, "_connect_once", lambda ip, port, timeout: 30.0)
+    ok = cfip._tcp_ping("1.2.3.4", 443, 10, 1.0, stop, warmup=True,
+                        max_latency=200, max_jitter=100)
+    assert ok["sent"] == 10
+    assert ok["received"] == 10
+    assert ok["jitter"] == 0.0
+
+
+def test_tcp_screen_filters_unreachable_and_slow(monkeypatch):
+    """粗筛：只连 1 次判活；首连超过 max_latency×1.5 才淘汰，阈值放宽。"""
+    stop = threading.Event()
+    lat = {"1.1.1.1": 50.0, "2.2.2.2": None, "3.3.3.3": 320.0}
+    monkeypatch.setattr(cfip, "_connect_once",
+                        lambda ip, port, timeout: lat.get(ip))
+    ok = cfip._tcp_screen("1.1.1.1", 443, 1.0, stop, max_latency=200)
+    assert ok["avg_latency"] == 50.0
+    assert ok["loss_rate"] == 0.0
+    dead = cfip._tcp_screen("2.2.2.2", 443, 1.0, stop, max_latency=200)
+    assert dead["avg_latency"] == 0.0
+    assert dead["loss_rate"] == 1.0
+    # 320ms > 200×1.5=300ms → 淘汰；50ms 在 20×1.5=30ms 之上 → 也淘汰
+    assert cfip._tcp_screen("3.3.3.3", 443, 1.0, stop, max_latency=200)["avg_latency"] == 0.0
+    assert cfip._tcp_screen("1.1.1.1", 443, 1.0, stop, max_latency=20)["avg_latency"] == 0.0
+
+
+def test_measure_latency_two_stage_screen_then_precise(monkeypatch):
+    """两阶段延迟：只有通过粗筛的 IP 进入精测，未通过的以 avg_latency=0 占位。"""
+    ips = [f"10.0.0.{i}" for i in range(1, 11)]
+    pinged = []
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        alive = int(ip.rsplit(".", 1)[1]) % 2 == 0
+        return {"ip": ip, "sent": 1, "received": 1 if alive else 0,
+                "loss_rate": 0.0 if alive else 1.0,
+                "avg_latency": 30.0 if alive else 0.0,
+                "jitter": 0.0, "speed": 0.0}
+
+    def fake_ping(ip, port, times, timeout, stop, **kw):
+        pinged.append((ip, kw))
+        return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
+                "avg_latency": 25.0, "jitter": 2.0, "speed": 0.0}
+
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
+    monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
+    conf = cfip.normalize_conf({"threads": 4, "test_times": 6})
+    rows = cfip.CfIpTester()._measure_latency(ips, conf, 1.0, 100, "首轮")
+    assert len(rows) == len(ips)
+    assert {ip for ip, _ in pinged} == set(ips[1::2])        # 仅偶数结尾的 5 个存活
+    assert all(kw == {"max_latency": 200, "max_jitter": 100} for _, kw in pinged)
+    alive_rows = [r for r in rows if r["avg_latency"] > 0]
+    assert len(alive_rows) == 5
+    assert all(r["sent"] == 6 for r in alive_rows)
+
+
 class _TestHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/redir":
@@ -423,9 +507,13 @@ def test_availability_check_extends_beyond_first_batch(monkeypatch):
     ips = [f"10.0.0.{i + 1}" for i in range(100)]
     index = {ip: i for i, ip in enumerate(ips)}
 
-    def fake_ping(ip, port, times, timeout, stop):
+    def fake_ping(ip, port, times, timeout, stop, **kw):
         return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
                 "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 1.0, "speed": 0.0}
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 0.0, "speed": 0.0}
 
     checked = []
 
@@ -436,6 +524,7 @@ def test_availability_check_extends_beyond_first_batch(monkeypatch):
     monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
     monkeypatch.setattr(cfip, "sample_ips", lambda ranges, count, *a, **k: ips)
     monkeypatch.setattr(cfip, "sample_second_round", lambda *a, **k: [])
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
     monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
     monkeypatch.setattr(cfip, "_check_url", fake_check)
 
@@ -451,9 +540,13 @@ def test_availability_check_reports_status_when_all_fail(monkeypatch):
     ips = [f"10.0.1.{i + 1}" for i in range(100)]
     index = {ip: i for i, ip in enumerate(ips)}
 
-    def fake_ping(ip, port, times, timeout, stop):
+    def fake_ping(ip, port, times, timeout, stop, **kw):
         return {"ip": ip, "sent": times, "received": times, "loss_rate": 0.0,
                 "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 1.0, "speed": 0.0}
+
+    def fake_screen(ip, port, timeout, stop, max_latency=0.0):
+        return {"ip": ip, "sent": 1, "received": 1, "loss_rate": 0.0,
+                "avg_latency": 10.0 + index[ip] * 0.1, "jitter": 0.0, "speed": 0.0}
 
     checked = []
 
@@ -464,6 +557,7 @@ def test_availability_check_reports_status_when_all_fail(monkeypatch):
     monkeypatch.setattr(cfip, "load_ranges", lambda path="": [])
     monkeypatch.setattr(cfip, "sample_ips", lambda ranges, count, *a, **k: ips)
     monkeypatch.setattr(cfip, "sample_second_round", lambda *a, **k: [])
+    monkeypatch.setattr(cfip, "_tcp_screen", fake_screen)
     monkeypatch.setattr(cfip, "_tcp_ping", fake_ping)
     monkeypatch.setattr(cfip, "_check_url", fake_check)
 
