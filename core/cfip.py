@@ -3,13 +3,13 @@
 流程与 cfst 一致：
 1. 从 Cloudflare 官方网段（或用户指定的 ip.txt）做首轮采样：按网段大小加权
    随机采样（大网段概率高，近似 cfst），跳过网络/广播地址；
-2. TCP 连接测延迟（两阶段）：先高并发对全部 IP 只连 1 次做粗筛（连不上或首连
-   明显超过延迟上限的直接淘汰），再对通过粗筛的 IP 在低并发下预热一次并连测 N 次
+2. TCP 连接测延迟（两阶段）：先按延迟测速并发数对全部 IP 只连 1 次做粗筛（连不上或
+   首连明显超过延迟上限的直接淘汰），再对通过粗筛的 IP 以相同并发预热一次并连测 N 次
    （默认 443 端口），统计平均延迟、丢包率与延迟波动；精测中途已确定不可能通过
    过滤的（平均延迟或极差必然超限、连续超时）提前放弃，省掉剩余次数的等待；
 3. 按延迟上限 / 下限、波动上限过滤，结果优先按丢包率升序、再按延迟+波动排序；
    二次采样：按首轮表现给各 /16 前缀打分，对表现最好的几个 /16 再随机采样
-   一批未测过的 /24（总数 = 随机采样 IP 数量，避开首轮已测 /24）补测一轮延迟；
+   一批 IP（总数 = 随机采样 IP 数量，不按 /24 排除或限制，仅避开首轮已测 IP 本身）；
 4. 可用性检查（并发，前移到下载候选确定之前）：用可用性检查网址逐个验证延迟
    候选 IP 能否真的打开站点，打不开的直接淘汰；按延迟排序分批检查，通过数
    不够时继续往后补查（上限 max(4×候选数, 60) 个）；
@@ -53,17 +53,15 @@ DEFAULT_CONF = {
     "threads": 10,
     "max_jitter": 100,
     "speed_count": 20,
-    "speed_seconds": 10,
+    "speed_seconds": 6,
     "results": 10,
 }
 
 # 下载测速时每个 IP 同时发起的连接数（固定内置为 1：单连接逐 IP 串行测速）
 DOWNLOAD_CONNS = 1
 
-# 延迟粗筛并发数：全部 IP 先只连 1 次判活（粗筛数值不参与最终统计，
-# 不受「低并发避免路由器排队测高延迟」的限制，并发可以高一些）
-SCREEN_THREADS = 40
 # 粗筛延迟放宽系数：首连耗时 ≤ max_latency × 该系数才进入精测（避免首次连接偏慢误杀好 IP）
+# （粗筛并发与精测一致，统一用配置里的 threads）
 SCREEN_LATENCY_FACTOR = 1.5
 
 # 快速测速（基于上次测速结果采样，跳过首轮全量采样与二次采样；
@@ -121,8 +119,23 @@ def normalize_conf(conf: dict) -> dict:
     turl = str(c.get("test_url") or "").strip()
     if turl and "://" not in turl:
         turl = "http://" + turl
-    c["test_url"] = turl            # 可用性检查链接，空 = 跳过该阶段
+    c["test_url"] = turl            # 可用性检查链接（测速前必填，空时 _test 直接跳过该阶段）
     return c
+
+
+def validate_start_conf(conf: dict) -> str:
+    """测速前校验配置：可用性检查网址必填且合法、下载测速网址合法。返回错误文案，空串=通过。"""
+    turl = str(conf.get("test_url") or "").strip()
+    if not turl:
+        return "请先填写可用性检查网址（用于验证 IP 能否打开目标站点）"
+    tu = urllib.parse.urlsplit(turl)
+    if tu.scheme not in ("http", "https") or not tu.hostname:
+        return "可用性检查网址不合法（需要 http/https 完整网址）"
+    if conf.get("speed_test"):
+        su = urllib.parse.urlsplit(str(conf.get("speed_url") or "").strip())
+        if su.scheme not in ("http", "https") or not su.hostname:
+            return "下载测速地址不合法（需要 http/https 完整网址）"
+    return ""
 
 
 def migrate_conf(conf: dict) -> dict:
@@ -165,6 +178,11 @@ def migrate_conf(conf: dict) -> dict:
         if c.get("test_times") == 20:
             c["test_times"] = DEFAULT_CONF["test_times"]
         c["_defaults_v6"] = True
+    if not c.get("_defaults_v7"):
+        # 单个 IP 下载时长默认 10 → 6 秒（缩短下载测速总耗时）
+        if c.get("speed_seconds") == 10:
+            c["speed_seconds"] = DEFAULT_CONF["speed_seconds"]
+        c["_defaults_v7"] = True
     c.pop("expand_neighbors", None)      # 已移除的功能，清掉旧配置里的残留键
     c.pop("min_speed", None)             # 已去掉的「速度下限」配置项
     c.pop("max_loss", None)              # 已去掉的「丢包率上限」配置项
@@ -242,7 +260,7 @@ def sample_second_round(all_rows: list[dict], tested: set[str],
                         ranges: list[ipaddress.IPv4Network], budget: int,
                         max_latency: int = 200, rng: random.Random | None = None,
                         top_buckets: int = SECOND_ROUND_TOP_BUCKETS) -> list[str]:
-    """基于首轮表现的 /16 前缀加权二次采样（不取已测 IP 所在的 /24 网段）。
+    """基于首轮表现的 /16 前缀加权二次采样（不避开 /24，只避开首轮已测 IP 本身）。
 
     算法：
     1. 按 /16 汇总首轮结果：对每个可达 IP（avg_latency>0）计算质量
@@ -250,12 +268,12 @@ def sample_second_round(all_rows: list[dict], tested: set[str],
        前缀得分 = (Σq + 0.4) / (可达样本数 + 2)，平滑掉偶然只测到 1 个 IP 的运气；
     2. 取得分最高的前 top_buckets 个 /16 作为重点区域，按得分占比分配预算
        （每桶至少 1 个、单桶不超过 40%，最大余数法取整）；
-    3. 在每个 /16 内随机挑一个首轮没出现过的 /24（首轮所有已测 IP 所在的 /24
-       全部排除，二次采样内部也不重复 /24），再随机取 .1~.254 主机地址并校验
-       落在允许网段内；若某 /16 可用 /24 不够，剩余配额在全部允许网段里随机补足。
+    3. 在每个 /16 内随机取 IP（**不按 /24 排除或限制**：首轮测过的 /24 照样可以再采，
+       同一 /24 也可以采多个 IP），只避开首轮已测 IP 本身与网段的网络/广播地址；
+       若某 /16 可用地址不足，剩余配额在全部允许网段里随机补足。
 
-    这样既不碰首轮（含 topN）的同 /24 网段，又把预算集中在首轮表现好的区域，
-    同时保证多个 /16 之间的多样性；总补测量固定为 budget（默认取 count）。
+    这样把预算集中在首轮表现好的 /16 区域，同时不放弃首轮好 IP 所在 /24 的邻居；
+    总补测量固定为 budget（默认取 count）。
     """
     rng = rng or random
     budget = max(0, int(budget))
@@ -307,76 +325,61 @@ def sample_second_round(all_rows: list[dict], tested: set[str],
         alloc[prefix] -= 1
         remaining += 1
 
-    def allowed(ip_str: str) -> bool:
-        obj = ipaddress.IPv4Address(ip_str)
+    def spans_of(lo_net: ipaddress.IPv4Network) -> list[tuple[int, int]]:
+        """允许网段与 lo_net 的交集区间（闭区间整数地址，跳过网络/广播地址）。"""
+        spans: list[tuple[int, int]] = []
         for net in ranges:
-            if obj not in net:
+            if not lo_net.overlaps(net):
                 continue
-            if net.num_addresses > 2 and obj in (net.network_address, net.broadcast_address):
-                continue
-            return True
-        return False
+            lo = max(int(lo_net.network_address), int(net.network_address))
+            hi = min(int(lo_net.broadcast_address), int(net.broadcast_address))
+            if net.num_addresses > 2:
+                if lo == int(net.network_address):
+                    lo += 1
+                if hi == int(net.broadcast_address):
+                    hi -= 1
+            if lo <= hi:
+                spans.append((lo, hi))
+        return spans
 
-    used_24: set[ipaddress.IPv4Network] = set()
-    for ip in tested:
-        try:
-            used_24.add(ipaddress.IPv4Network(f"{ip}/24", strict=False))
-        except ValueError:
-            pass
     seen = set(tested)
     out: list[str] = []
+
+    def fill(spans: list[tuple[int, int]], need: int) -> None:
+        """从区间列表按地址数加权随机取 need 个未测过的 IP（不限制 /24）。"""
+        weights = [hi - lo + 1 for lo, hi in spans]
+        if need <= 0 or not spans or sum(weights) <= 0:
+            return
+        attempts = 0
+        limit = max(need * 20, 100)
+        while need > 0 and attempts < limit:
+            attempts += 1
+            lo, hi = rng.choices(spans, weights=weights, k=1)[0]
+            ip = str(ipaddress.IPv4Address(lo + rng.randrange(hi - lo + 1)))
+            if ip in seen:
+                continue
+            seen.add(ip)
+            out.append(ip)
+            need -= 1
+
     for _score, prefix in chosen:
         need = alloc.get(prefix, 0)
         if need <= 0:
             continue
-        pnet = ipaddress.IPv4Network(prefix)
-        base = int(pnet.network_address)
-        candidates24 = []
-        for i in range(256):
-            n24 = ipaddress.IPv4Network(
-                f"{ipaddress.IPv4Address(base + i * 256)}/24", strict=False)
-            if n24 in used_24:
-                continue
-            if not any(n24.overlaps(net) for net in ranges):
-                continue
-            candidates24.append(n24)
-        rng.shuffle(candidates24)
-        for n24 in candidates24:
-            if need <= 0:
-                break
-            hosts = list(range(1, 255))
-            rng.shuffle(hosts)
-            picked = ""
-            for off in hosts:
-                ip = str(ipaddress.IPv4Address(int(n24.network_address) + off))
-                if ip in seen or not allowed(ip):
-                    continue
-                picked = ip
-                break
-            if picked:
-                used_24.add(n24)
-                seen.add(picked)
-                out.append(picked)
-                need -= 1
+        fill(spans_of(ipaddress.IPv4Network(prefix)), need)
 
-    # 个别 /16 可用 /24 不足时，在全部允许网段里随机补足（仍避开已用 /24）
+    # 个别 /16 可用地址不足时，在全部允许网段里随机补足
     leftover = budget - len(out)
-    weights = [net.num_addresses for net in ranges]
-    attempts = 0
-    while leftover > 0 and attempts < max(200, budget * 50):
-        attempts += 1
-        net = rng.choices(ranges, weights=weights, k=1)[0]
-        ip = str(net.network_address + rng.randrange(net.num_addresses))
-        try:
-            n24 = ipaddress.IPv4Network(f"{ip}/24", strict=False)
-        except ValueError:
-            continue
-        if n24 in used_24 or ip in seen or not allowed(ip):
-            continue
-        used_24.add(n24)
-        seen.add(ip)
-        out.append(ip)
-        leftover -= 1
+    if leftover > 0:
+        full_spans: list[tuple[int, int]] = []
+        for net in ranges:
+            lo, hi = int(net.network_address), int(net.broadcast_address)
+            if net.num_addresses > 2:
+                lo += 1
+                hi -= 1
+            if lo <= hi:
+                full_spans.append((lo, hi))
+        fill(full_spans, leftover)
     return out
 
 
@@ -968,15 +971,15 @@ class CfIpTester:
     # ---- 延迟测速（两阶段：粗筛 → 精测）----
     def _measure_latency(self, ips: list[str], conf: dict, timeout: float,
                          max_jitter: float, label: str) -> list[dict]:
-        """先高并发单次连接粗筛，再对通过者按配置并发测满次数（带早停）。
+        """先单次连接粗筛，再对通过者测满次数（带早停）；粗筛与精测使用同一并发数。
 
         粗筛只判活 + 淘汰首连就明显超限的 IP，不产出最终数值；通过粗筛的 IP
-        才进入精测，延迟/丢包/极差都在低并发下测满 test_times 次得到。
+        才进入精测，延迟/丢包/极差都测满 test_times 次得到。
         返回结构与原先单阶段测速一致（未通过粗筛的 IP 以 avg_latency=0 占位）。
         """
         if not ips:
             return []
-        workers = min(SCREEN_THREADS, len(ips))
+        workers = min(int(conf["threads"]), len(ips))
         self._set(stage="latency", tested=0, total=len(ips),
                   message=f"{label}延迟粗筛：{len(ips)} 个 IP 单次连接判活（并发 {workers}）")
         screened = self._run_pool(
@@ -1059,7 +1062,7 @@ class CfIpTester:
 
             # ---- 二次采样测速 ----
             # 按首轮各 /16 前缀的表现加权，取表现最好的几个 /16 再随机采样一批
-            # 未测过的 /24 补测（总数量 = count），不碰首轮任何已测 IP 的同 /24 网段；
+            # IP 补测（总数量 = count，不避开 /24，仅避开首轮已测 IP 本身）；
             # 合格结果合并后按丢包率优先重新排序。
             extra_ips = sample_second_round(all_rows, set(ips), ranges,
                                             conf["count"], conf["max_latency"])

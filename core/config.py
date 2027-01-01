@@ -65,13 +65,13 @@ DEFAULT_CONFIG = {
         "test_times": 10,       # 每个 IP 的延迟测速次数（TCP 连接，另有 1 次预热不计分）
         "max_latency": 200,     # 平均延迟上限（ms），对应 cfst -tl
         "min_latency": 0,       # 平均延迟下限（ms），对应 cfst -tll
-        "threads": 10,          # 延迟测速并发数（仅 TCP 连接；下载测速按 IP 串行）
+        "threads": 10,          # 延迟测速并发数（粗筛与精测共用；下载测速按 IP 串行）
         "max_jitter": 100,      # 延迟波动上限（ms，多次测速最大-最小差值），0=不启用
         "speed_test": True,     # 是否做下载测速
         "speed_url": "https://speed.cloudflare.com/__down?bytes=50000000",  # 下载测速网址
-        "test_url": "",         # 可用性检查网址（直连 IP 打开该网址，200-399 可用），空 = 跳过
+        "test_url": "",         # 可用性检查网址（测速前必填；直连 IP 打开该网址，200-399 可用）
         "speed_count": 20,      # 参与下载测速的 IP 数量（延迟最快的前 N 个）
-        "speed_seconds": 10,    # 单个 IP 下载测速总时长（秒），反复请求取持续吞吐
+        "speed_seconds": 6,     # 单个 IP 下载测速总时长（秒），反复请求取持续吞吐
         "results": 10,          # 保留并输出前 N 个结果（只按下载速度排序）
         "best_ip": "",          # 最近一次测速的最佳 IP
         "last_update": None,    # 最近一次测速时间

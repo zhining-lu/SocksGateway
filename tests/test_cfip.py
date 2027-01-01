@@ -18,7 +18,7 @@ def test_normalize_conf_defaults():
     assert c["max_jitter"] == 100
     assert c["threads"] == 10
     assert c["speed_count"] == 20
-    assert c["speed_seconds"] == 10
+    assert c["speed_seconds"] == 6
     assert "speed_conns" not in c
     assert "subnet_top" not in c
     assert "subnet_samples" not in c
@@ -35,7 +35,7 @@ def test_migrate_conf_upgrades_old_defaults_once():
     c = cfip.migrate_conf(old)
     assert c["count"] == 500             # 500 → 1000 → 500
     assert c["test_times"] == 10         # 4 → 5 → 20 → 10
-    assert c["speed_seconds"] == 10
+    assert c["speed_seconds"] == 6       # 10 → 6
     assert c["speed_count"] == 20
     assert "min_speed" not in c          # 已去掉的配置项被清掉
     assert "max_loss" not in c
@@ -44,6 +44,7 @@ def test_migrate_conf_upgrades_old_defaults_once():
     assert c["_defaults_v4"] is True
     assert c["_defaults_v5"] is True
     assert c["_defaults_v6"] is True
+    assert c["_defaults_v7"] is True
     # 只迁一次：之后用户手动改回旧值不会被再次覆盖
     c["count"] = 1000
     c["threads"] = 50
@@ -65,7 +66,23 @@ def test_migrate_conf_v5_download_defaults():
     old["_defaults_v5"] = False
     c = cfip.migrate_conf(old)
     assert c["speed_count"] == 20
-    assert c["speed_seconds"] == 10
+    assert c["speed_seconds"] == 6      # 当前默认就是 6 秒
+
+
+def test_migrate_conf_v7_download_seconds():
+    """单个 IP 下载时长默认 10 → 6 秒：只升级仍是旧默认值 10 的项。"""
+    old = cfip.normalize_conf({"speed_seconds": 10})
+    for k in ("_defaults_v2", "_defaults_v3", "_defaults_v4", "_defaults_v5", "_defaults_v6"):
+        old[k] = True
+    old["_defaults_v7"] = False
+    c = cfip.migrate_conf(old)
+    assert c["speed_seconds"] == 6
+    # 用户手动改过的值保持不变
+    old2 = cfip.normalize_conf({"speed_seconds": 8})
+    for k in ("_defaults_v2", "_defaults_v3", "_defaults_v4", "_defaults_v5", "_defaults_v6"):
+        old2[k] = True
+    old2["_defaults_v7"] = False
+    assert cfip.migrate_conf(old2)["speed_seconds"] == 8
 
 
 def test_migrate_conf_v6_latency_defaults():
@@ -91,7 +108,7 @@ def test_migrate_conf_keeps_customized_values():
     c = cfip.migrate_conf(custom)
     assert c["count"] == 800
     assert c["test_times"] == 3
-    assert c["speed_seconds"] == 10
+    assert c["speed_seconds"] == 6
     assert c["speed_count"] == 20
     assert "min_speed" not in c
     assert c["threads"] == 10
@@ -116,6 +133,23 @@ def test_normalize_conf_bad_values_fall_back():
     c = cfip.normalize_conf({"port": "abc", "max_jitter": "xxx"})
     assert c["port"] == 443
     assert c["max_jitter"] == 100
+
+
+def test_validate_start_conf_requires_test_url():
+    """测速前校验：可用性检查网址必填且合法、下载测速网址合法。"""
+    c = cfip.normalize_conf({"test_url": "", "speed_test": True})
+    assert "请先填写可用性检查网址" in cfip.validate_start_conf(c)
+    bad = cfip.normalize_conf({"test_url": "http://", "speed_test": True})
+    assert "可用性检查网址不合法" in cfip.validate_start_conf(bad)
+    ok = cfip.normalize_conf({"test_url": "www.ehadoop.bond",
+                              "speed_url": "speed.cloudflare.com/x"})
+    assert cfip.validate_start_conf(ok) == ""
+    bad_speed = cfip.normalize_conf({"test_url": "www.ehadoop.bond", "speed_test": True})
+    bad_speed["speed_url"] = "ftp://bad"
+    assert "下载测速地址不合法" in cfip.validate_start_conf(bad_speed)
+    no_speed = cfip.normalize_conf({"test_url": "www.ehadoop.bond", "speed_test": False})
+    no_speed["speed_url"] = "ftp://bad"
+    assert cfip.validate_start_conf(no_speed) == ""    # 关掉下载测速时不校验测速地址
 
 
 # ---------------- 网段解析与采样 ----------------
@@ -160,7 +194,8 @@ def test_sample_ips_skips_network_and_broadcast():
     assert one == ["1.2.3.4"]
 
 
-def test_sample_second_round_avoids_tested_subnets_and_focuses_good_prefix():
+def test_sample_second_round_focuses_good_prefix_without_24_restriction():
+    """二次采样聚焦首轮得分最高的 /16，不避开 /24，只避开首轮已测 IP 本身。"""
     import ipaddress
     import random
     ranges = [ipaddress.ip_network("104.16.0.0/13")]
@@ -170,15 +205,11 @@ def test_sample_second_round_avoids_tested_subnets_and_focuses_good_prefix():
         {"ip": "104.17.1.7", "avg_latency": 180, "loss_rate": 0.2},
     ]
     tested = {"104.16.1.5", "104.16.1.6", "104.17.1.7"}
-    used24 = {ip.rsplit(".", 1)[0] for ip in tested}
     out = cfip.sample_second_round(all_rows, tested, ranges, budget=8,
                                    max_latency=200, rng=random.Random(7))
     assert len(out) == 8
     assert len(set(out)) == 8
-    # 不取首轮已测 IP 所在的 /24（自然也不取 topN 的同网段）
-    assert all(ip.rsplit(".", 1)[0] not in used24 for ip in out)
-    # 二次采样内部也不重复 /24，且都落在允许网段内
-    assert len({ip.rsplit(".", 1)[0] for ip in out}) == 8
+    assert not (set(out) & tested)                 # 只避开已测 IP 本身
     net = ipaddress.ip_network("104.16.0.0/13")
     assert all(ipaddress.ip_address(ip) in net for ip in out)
     # top_buckets=1 时只采首轮表现最好的 /16
@@ -187,6 +218,14 @@ def test_sample_second_round_avoids_tested_subnets_and_focuses_good_prefix():
                                          top_buckets=1)
     assert len(only_best) == 5
     assert all(ip.startswith("104.16.") for ip in only_best)
+    # 允许网段只有一个 /24 且已被首轮测过：仍能在这个 /24 内采到新 IP
+    one24 = [ipaddress.ip_network("104.16.1.0/24")]
+    same = cfip.sample_second_round(all_rows, tested, one24, budget=5,
+                                    max_latency=200, rng=random.Random(7))
+    assert len(same) == 5
+    assert len(set(same)) == 5
+    assert all(ip.startswith("104.16.1.") for ip in same)
+    assert not (set(same) & tested)
 
 
 def test_sample_ips_weighted_by_range_size():

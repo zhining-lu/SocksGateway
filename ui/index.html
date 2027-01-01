@@ -356,7 +356,7 @@
               <div><span class="muted">最近测速</span><b id="cfip-last">尚未测速</b></div>
               <div><span class="muted">Hosts 绑定</span><b id="cfip-hosts">—</b></div>
             </div>
-            <p class="hint">测出的优选 IP 可用于 Cloudflare CDN 站点的 Hosts 绑定、自建节点配置等场景。测速为直连，不经过上游代理。延迟结果按丢包率优先排序；二次采样按首轮表现挑选重点 /16 网段、避开已测 /24；最终结果只按下载速度从高到低排序。「快速测速」基于上次结果采样 IP（结果 IP + 同 /24 邻居 + 同 /16 采样，采样总数为随机采样 IP 数量的一半）复测，跳过全量采样，其余运行参数与普通测速一致。在结果表里点「设为 Hosts」可把该 IP 绑定到「可用性检查网址」的域名；写入需要管理员权限（会弹 UAC），修改前自动备份 hosts 并刷新 DNS 缓存。</p>
+            <p class="hint">测出的优选 IP 可用于 Cloudflare CDN 站点的 Hosts 绑定、自建节点配置等场景。测速为直连，不经过上游代理。延迟结果按丢包率优先排序；二次采样按首轮表现挑选重点 /16 网段（不避开 /24，只避开已测 IP 本身）；最终结果只按下载速度从高到低排序。「快速测速」基于上次结果采样 IP（结果 IP + 同 /24 邻居 + 同 /16 采样，采样总数为随机采样 IP 数量的一半）复测，跳过全量采样，其余运行参数与普通测速一致。在结果表里点「设为 Hosts」可把该 IP 绑定到「可用性检查网址」的域名；写入需要管理员权限（会弹 UAC），修改前自动备份 hosts 并刷新 DNS 缓存。</p>
           </div>
         </div>
 
@@ -389,7 +389,7 @@
               <div class="inline">
                 <input type="text" id="f-cfip-testurl" spellcheck="false" placeholder="例如 https://www.cloudflare.com">
               </div>
-              <p class="hint">填了会在下载测速前先对延迟候选做「直连该 IP 打开这个网址」的真实检查（等价于改 Hosts），打不开的直接淘汰、通过的才进入下载测速；留空 = 跳过检查。网址跑在 Cloudflare 后面才有效。写入本地 Hosts 时绑定的域名也取自这里的主机名。</p>
+              <p class="hint">必填：测速前会先检查是否填写，未填会直接提示并拒绝开始。填了会在下载测速前先对延迟候选做「直连该 IP 打开这个网址」的真实检查（等价于改 Hosts），打不开的直接淘汰、通过的才进入下载测速。网址跑在 Cloudflare 后面才有效。写入本地 Hosts 时绑定的域名也取自这里的主机名。</p>
             </div>
             <div class="field" style="grid-column: 1 / -1">
               <label>下载测速网址</label>
@@ -406,7 +406,7 @@
             <div class="field">
               <label>随机采样 IP 数量</label>
               <input type="number" id="f-cfip-count" min="10" max="5000">
-              <p class="hint">首轮随机采样的 IP 数，默认 500：按网段大小加权随机采样（大网段概率更高，跳过网络/广播地址）；二次采样也按此数量再采一批（按首轮表现加权、避开已测 /24）。</p>
+              <p class="hint">首轮随机采样的 IP 数，默认 500：按网段大小加权随机采样（大网段概率更高，跳过网络/广播地址）；二次采样也按此数量再采一批（按首轮表现加权，不避开 /24，只避开已测 IP 本身）。</p>
             </div>
             <div class="field">
               <label>下载测速</label>
@@ -421,7 +421,7 @@
             <div class="field">
               <label>单个 IP 下载时长（秒）</label>
               <input type="number" id="f-cfip-speed-sec" min="3" max="60">
-              <p class="hint">每个 IP 反复请求共下载的时长，默认 10 秒。</p>
+              <p class="hint">每个 IP 反复请求共下载的时长，默认 6 秒。</p>
             </div>
             <div class="field">
               <label>保留结果数量</label>
@@ -456,7 +456,7 @@
               <div class="field">
                 <label>延迟测速并发数</label>
                 <input type="number" id="f-cfip-threads" min="1" max="500">
-                <p class="hint">仅用于延迟精测阶段的 TCP 连接并发，默认 10。并发太高会让弱路由器/光猫排队，反而把延迟和抖动测高；进入精测前会先以 40 并发做一轮单次连接粗筛（只判活、不产出最终数值），所以这里保持低并发不影响速度。下载测速按 IP 串行（一次只测 1 个 IP），每个 IP 固定用 1 条连接下载。</p>
+                <p class="hint">延迟测速的 TCP 连接并发数，默认 10，粗筛与精测使用同一个并发数。并发太高会让弱路由器/光猫排队，反而把延迟和抖动测高；粗筛阶段每个 IP 只连 1 次（只判活、不产出最终数值），通过者再以相同并发测满次数。下载测速按 IP 串行（一次只测 1 个 IP），每个 IP 固定用 1 条连接下载。</p>
               </div>
               <div class="field">
                 <label>每个 IP 延迟测速次数</label>

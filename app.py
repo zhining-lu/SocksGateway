@@ -15,7 +15,6 @@ import tempfile
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -489,12 +488,12 @@ class Api:
         if self.cfip_tester.running():
             return {"ok": False, "message": "测速正在进行中"}
         conf = cfipmod.normalize_conf(self.cfg.get("cfip") or {})
+        # 测速前校验：可用性检查网址必填、下载测速网址合法，别让用户等半天才报错
+        err = cfipmod.validate_start_conf(conf)
+        if err:
+            return {"ok": False, "message": err}
         self.cfg["cfip"] = conf
         cfgmod.save(self.cfg)
-        # 提前校验测速地址，别让用户等半天才报错
-        u = urllib.parse.urlsplit(conf["speed_url"])
-        if conf["speed_test"] and (u.scheme not in ("http", "https") or not u.hostname):
-            return {"ok": False, "message": "下载测速地址不合法（需要 http/https 完整网址）"}
         self._cfip_quick = False
         self.cfip_tester.start(conf, on_done=self._cfip_on_done)
         log_event(f"CF IP 测速开始（{conf['count']} 个 IP，端口 {conf['port']}）")
@@ -509,11 +508,11 @@ class Api:
         seeds = cf.get("seed_results") or cf.get("last_results") or []
         if not seeds:
             return {"ok": False, "message": "还没有测速结果，请先完成一次完整测速"}
+        err = cfipmod.validate_start_conf(conf)
+        if err:
+            return {"ok": False, "message": err}
         qconf = dict(conf)
         qconf["seed_results"] = seeds
-        u = urllib.parse.urlsplit(qconf["speed_url"])
-        if qconf["speed_test"] and (u.scheme not in ("http", "https") or not u.hostname):
-            return {"ok": False, "message": "下载测速地址不合法（需要 http/https 完整网址）"}
         self._cfip_quick = True
         self.cfip_tester.start(qconf, on_done=self._cfip_on_done, quick=True)
         log_event(f"CF IP 快速测速开始（基于 {len(seeds)} 条历史结果采样）")

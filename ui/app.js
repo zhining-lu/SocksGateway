@@ -252,7 +252,7 @@
     $("#f-cfip-results").value = cf.results || 10;
     $("#f-cfip-speed").checked = !!cf.speed_test;
     $("#f-cfip-speed-count").value = cf.speed_count || 20;
-    $("#f-cfip-speed-sec").value = cf.speed_seconds || 10;
+    $("#f-cfip-speed-sec").value = cf.speed_seconds || 6;
     $("#cfip-best").textContent = cf.best_ip || "—";
     $("#cfip-last").textContent = cf.last_update || "尚未测速";
     renderCfipResults(cf.last_results || []);
@@ -408,7 +408,7 @@
     num("#f-cfip-jitter", "max_jitter", 100);
     num("#f-cfip-results", "results", 10);
     num("#f-cfip-speed-count", "speed_count", 20);
-    num("#f-cfip-speed-sec", "speed_seconds", 10);
+    num("#f-cfip-speed-sec", "speed_seconds", 6);
     $("#f-cfip-ipfile").addEventListener("change", (e) => {
       C.cfip.ip_file = e.target.value.trim(); saveCfg(true);
     });
