@@ -79,7 +79,9 @@ input, textarea, select { user-select: text; }
   stroke-linecap: round; stroke-linejoin: round; opacity: .78;
 }
 .nav-item:hover { background: #f5f7fb; }
-.nav-item.active { background: var(--brand-soft); color: var(--brand-dark); font-weight: 600; }
+.nav-item.active { background: var(--brand-soft); color: var(--brand-dark); }
+/* 选中态不再改 font-weight：雅黑没有半粗字重，600 会触发浏览器合成假粗体，
+   中文笔画发虚且字宽变化会让文字轻微抖动；靠背景/颜色/左侧竖条区分即可 */
 .nav-item.active::before {
   content: ""; position: absolute; left: -12px; top: 8px; bottom: 8px;
   width: 3px; border-radius: 0 3px 3px 0; background: var(--brand);
@@ -407,3 +409,21 @@ details.grid-2, .pad.grid-2 { display: grid; grid-template-columns: repeat(2, mi
   .kv { grid-template-columns: 1fr; }
   .card-head { flex-wrap: wrap; }
 }
+
+/* 优选节点：测速进度条 */
+.cfip-progress { margin-top: 16px; }
+.cfip-progress-head {
+  display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px;
+}
+.cfip-progress-head b { font-size: 13px; font-weight: 650; }
+.cfip-progress-head b.err { color: var(--danger); }
+.bar {
+  height: 7px; border-radius: 5px; background: var(--line-soft);
+  overflow: hidden;
+}
+.bar i {
+  display: block; height: 100%; width: 0;
+  background: linear-gradient(90deg, var(--brand), var(--brand-dark));
+  border-radius: 5px; transition: width .5s ease;
+}
+.cfip-msg { margin-top: 8px; font-size: 12px; color: var(--muted); }

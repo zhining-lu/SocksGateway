@@ -21,6 +21,7 @@
     server: ["代理服务器", "上游 SOCKS5 地址、网关监听与不代理列表"],
     switch: ["切换规则", "按域名决定走代理还是直连"],
     rulelist: ["规则列表", "订阅 AutoProxy / gfwlist 规则并自动分流"],
+    cfip: ["优选节点", "测出延迟最低、下载最快的 Cloudflare CDN IP"],
     system: ["系统代理", "把 Windows 全局流量交给本地网关"],
   };
 
@@ -227,6 +228,183 @@
       : "尚未下载规则列表。";
   }
 
+  /* ---------------- 优选节点 ---------------- */
+  let cfipStage = "idle";        // idle | latency | speed | check | done | error
+  const CFIP_STAGE_TEXT = {
+    latency: "延迟测速中", speed: "下载测速中",
+    check: "可用性检查中", done: "测速完成", error: "测速失败",
+  };
+
+  function renderCfip() {
+    const cf = C.cfip || {};
+    $("#f-cfip-testurl").value = cf.test_url || "";
+    $("#f-cfip-url").value = cf.speed_url || "https://speed.cloudflare.com/__down?bytes=50000000";
+    $("#f-cfip-ipfile").value = cf.ip_file || "";
+    $("#f-cfip-port").value = cf.port || 443;
+    $("#f-cfip-count").value = cf.count || 500;
+    $("#f-cfip-threads").value = cf.threads || 20;
+    $("#f-cfip-times").value = cf.test_times || 20;
+    $("#f-cfip-tl").value = cf.max_latency || 200;
+    $("#f-cfip-tll").value = cf.min_latency || 0;
+    $("#f-cfip-jitter").value = cf.max_jitter != null ? cf.max_jitter : 100;
+    $("#f-cfip-results").value = cf.results || 10;
+    $("#f-cfip-speed").checked = !!cf.speed_test;
+    $("#f-cfip-speed-count").value = cf.speed_count || 20;
+    $("#f-cfip-speed-sec").value = cf.speed_seconds || 10;
+    $("#cfip-best").textContent = cf.best_ip || "—";
+    $("#cfip-last").textContent = cf.last_update || "尚未测速";
+    renderCfipResults(cf.last_results || []);
+  }
+
+  function renderCfipResults(rows) {
+    const body = $("#cfip-result-body");
+    $("#cfip-result-count").textContent = rows.length ? `共 ${rows.length} 个` : "—";
+    if (!rows.length) {
+      body.innerHTML = `<tr class="empty"><td colspan="7">尚未测速</td></tr>`;
+      return;
+    }
+    const best = rows[0].ip;
+    body.innerHTML = rows.map((r, i) => {
+      const avail = r.check_status != null
+        ? (r.available
+          ? '<span class="tag ok">✓ 可用</span>'
+          : `<span class="tag err" title="直连该 IP 打不开测试链接">HTTP ${r.check_status || "失败"}</span>`)
+        : "—";
+      const stab = r.speed_stability != null
+        ? ` title="下载速度稳定性 ${(Number(r.speed_stability) * 100).toFixed(0)}%"` : "";
+      const speed = r.speed
+        ? `<span${stab}>${r.speed} MB/s</span>`
+        : (r.speed_note ? `<span title="下载测速失败">${esc(r.speed_note)}</span>` : "—");
+      return `
+      <tr>
+        <td class="num">${i + 1}</td>
+        <td class="host">${esc(r.ip)}${r.ip === best ? ' <span class="tag ok">最佳</span>' : ""}</td>
+        <td class="num">${(Number(r.loss_rate) * 100).toFixed(2)}%</td>
+        <td class="num">${r.avg_latency} ms</td>
+        <td class="num">${r.jitter != null ? r.jitter + " ms" : "—"}</td>
+        <td class="num">${speed}</td>
+        <td>${avail}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  function applyCfipState(st) {
+    if (!st) return;
+    cfipStage = st.stage || "idle";
+    const active = cfipStage === "latency" || cfipStage === "speed"
+      || cfipStage === "check";
+    $("#cfip-progress").hidden = !active && cfipStage !== "done" && cfipStage !== "error";
+    if (cfipStage === "idle") { $("#cfip-progress").hidden = true; }
+    $("#btn-cfip-start").disabled = active;
+    $("#btn-cfip-stop").disabled = !active;
+    const stageEl = $("#cfip-stage");
+    stageEl.textContent = CFIP_STAGE_TEXT[cfipStage] || "—";
+    stageEl.className = cfipStage === "error" ? "err" : "";
+    let pct = 0, cnt = "";
+    if (cfipStage === "latency" || cfipStage === "check") {
+      pct = st.total ? (st.tested / st.total) * 100 : 0;
+      cnt = `${st.tested} / ${st.total}`;
+    } else if (cfipStage === "speed") {
+      pct = st.speed_total ? (st.speed_done / st.speed_total) * 100 : 0;
+      cnt = `${st.speed_done} / ${st.speed_total}`;
+    }
+    $("#cfip-count").textContent = cnt;
+    $("#cfip-bar").style.width = Math.min(100, pct) + "%";
+    $("#cfip-msg").textContent = st.message || "";
+    if (cfipStage === "done" || cfipStage === "error") {
+      renderCfipResults(st.results || []);
+      if (st.best_ip) $("#cfip-best").textContent = st.best_ip;
+    }
+  }
+
+  async function pollCfipOnce() {
+    const st = await call("cfip_poll");
+    applyCfipState(st);
+    if (cfipStage === "done" || cfipStage === "error") {
+      // 结果已由后端写进配置，拉一次全量同步（不重绘输入框）
+      const full = await call("get_state");
+      if (full && full.ok) {
+        C = full.config;
+        $("#cfip-last").textContent = C.cfip && C.cfip.last_update || "尚未测速";
+      }
+    }
+    return ["latency", "speed", "check"].includes(cfipStage);
+  }
+
+  function bindCfip() {
+    const num = (id, key, fallback) => {
+      $(id).addEventListener("change", (e) => {
+        const v = Number(e.target.value);
+        C.cfip[key] = Number.isFinite(v) && e.target.value !== "" ? v : fallback;
+        saveCfg(true);
+      });
+    };
+    num("#f-cfip-port", "port", 443);
+    num("#f-cfip-count", "count", 500);
+    num("#f-cfip-threads", "threads", 20);
+    num("#f-cfip-times", "test_times", 20);
+    num("#f-cfip-tl", "max_latency", 200);
+    num("#f-cfip-tll", "min_latency", 0);
+    num("#f-cfip-jitter", "max_jitter", 100);
+    num("#f-cfip-results", "results", 10);
+    num("#f-cfip-speed-count", "speed_count", 20);
+    num("#f-cfip-speed-sec", "speed_seconds", 10);
+    $("#f-cfip-ipfile").addEventListener("change", (e) => {
+      C.cfip.ip_file = e.target.value.trim(); saveCfg(true);
+    });
+    $("#btn-cfip-pick").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true; btn.textContent = "选择中…";
+      try {
+        const r = await call("cfip_pick_file");
+        if (r.ok && r.path) {
+          C.cfip.ip_file = r.path;
+          $("#f-cfip-ipfile").value = r.path;
+          saveCfg(true);
+        }
+      } finally {
+        btn.disabled = false; btn.textContent = "选择…";
+      }
+    });
+    $("#f-cfip-speed").addEventListener("change", (e) => {
+      C.cfip.speed_test = e.target.checked; saveCfg(true);
+    });
+    $("#f-cfip-url").addEventListener("change", (e) => {
+      C.cfip.speed_url = e.target.value.trim(); saveCfg(true);
+    });
+    $("#f-cfip-testurl").addEventListener("change", (e) => {
+      C.cfip.test_url = e.target.value.trim(); saveCfg(true);
+    });
+    $("#btn-cfip-start").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      const r = await call("cfip_start");
+      btn.disabled = false;
+      toast(r.message, r.ok ? "ok" : "err");
+      if (r.ok) {
+        cfipStage = "latency";
+        applyCfipState({ stage: "latency", tested: 0, total: C.cfip.count || 500 });
+      }
+    });
+    $("#btn-cfip-stop").addEventListener("click", async () => {
+      const r = await call("cfip_stop");
+      toast(r.message, r.ok ? "ok" : "err");
+    });
+    $("#btn-cfip-save").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      clearTimeout(saveTimer);
+      try {
+        const r = await call("save_config", JSON.parse(JSON.stringify(C)));
+        toast(r.message || (r.ok ? "配置已保存" : "保存失败"), r.ok ? "ok" : "err");
+      } catch (err) {
+        toast("保存失败", "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   function renderSystem(info) {
     const cur = (info && info.current) || {};
     $("#sys-enable").textContent = String(cur.ProxyEnable == null ? 0 : cur.ProxyEnable);
@@ -322,6 +500,8 @@
       renderRules();
       renderRuleList();
       renderSystem(st.system_proxy);
+      renderCfip();
+      pollCfipOnce().catch(() => {});   // 有正在进行的测速时自动接上进度
       applyStatus(st.status);
       applyStats(st.status.stats, st.status.uptime);
       $("#ver").textContent = "v" + (st.env.version || "1.0.0");
@@ -365,6 +545,10 @@
       }
       // 输出面板展开时跟着脚本持续刷新
       if (!$("#bat-out").hidden && tick % 3 === 0) refreshBatOut();
+      // CF 测速进行中时跟一拍进度；pollCfipOnce 在结束时自己落库渲染
+      if (["latency", "speed", "check"].includes(cfipStage)) {
+        pollCfipOnce().catch(() => {});
+      }
     }, 1000);
   }
 
@@ -618,7 +802,7 @@
   /* ---------------- 启动 ---------------- */
   function boot() {
     bindNav(); bindServer(); bindRules(); bindRuleList(); bindSystem(); bindToggles(); bindTests();
-    bindRequests();
+    bindRequests(); bindCfip();
     if (location.hash.length > 1) showPage(location.hash.slice(1));
     refreshAll(false).then(async () => {
       if (C && C.auto_start_gateway && !running) {

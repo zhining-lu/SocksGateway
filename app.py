@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +22,7 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 from core import __version__ as APP_VERSION  # noqa: E402
+from core import cfip as cfipmod  # noqa: E402
 from core import config as cfgmod  # noqa: E402
 from core import gateway as gwmod  # noqa: E402
 from core import launcher as launchermod  # noqa: E402
@@ -89,7 +91,17 @@ class Api:
         self.core = core
         self.cfg = core.cfg
         self.gateway = core.gateway
+        self.cfip_tester = cfipmod.CfIpTester()
         self.window = None
+        # 旧配置迁移：已保存的测速地址若命中风控（≥100MB）或为空，启动时就地修正并落盘，
+        # 而不是等点了「开始测速」才由 normalize_conf 降级——否则界面一直显示旧值。
+        # 同时把仍是旧版默认值的项一次性升级到更「稳+快」的新默认值（用户改过的值保留）。
+        cf = self.cfg.get("cfip")
+        if isinstance(cf, dict):
+            fixed = cfipmod.migrate_conf(cfipmod.normalize_conf(cf))
+            if fixed != cf:
+                self.cfg["cfip"] = fixed
+                cfgmod.save(self.cfg)
 
     # ---------------- 状态 ----------------
     def get_state(self):
@@ -441,6 +453,44 @@ class Api:
                 except Exception as e:  # noqa: BLE001
                     return None, str(e)
             return None, str(first_err)
+
+    # ---------------- CF 优选 IP ----------------
+    def cfip_start(self):
+        """按界面配置开始 CF IP 测速（后台线程，进度用 cfip_poll 拉取）。"""
+        if self.cfip_tester.running():
+            return {"ok": False, "message": "测速正在进行中"}
+        conf = cfipmod.normalize_conf(self.cfg.get("cfip") or {})
+        self.cfg["cfip"] = conf
+        cfgmod.save(self.cfg)
+        # 提前校验测速地址，别让用户等半天才报错
+        u = urllib.parse.urlsplit(conf["speed_url"])
+        if conf["speed_test"] and (u.scheme not in ("http", "https") or not u.hostname):
+            return {"ok": False, "message": "下载测速地址不合法（需要 http/https 完整网址）"}
+        self.cfip_tester.start(conf, on_done=self._cfip_on_done)
+        log_event(f"CF IP 测速开始（{conf['count']} 个 IP，端口 {conf['port']}）")
+        return {"ok": True, "message": "已开始 CF IP 测速"}
+
+    def _cfip_on_done(self, results: list):
+        """测速完成：把结果与最佳 IP 存进配置，重启后界面仍能看到。"""
+        cf = self.cfg.setdefault("cfip", {})
+        cf["last_results"] = results[:100]
+        cf["best_ip"] = results[0]["ip"] if results else ""
+        cf["last_update"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        cfgmod.save(self.cfg)
+        log_event(f"CF IP 测速完成，最佳 IP {cf['best_ip'] or '无'}")
+
+    def cfip_stop(self):
+        if not self.cfip_tester.running():
+            return {"ok": True, "message": "当前没有进行中的测速"}
+        self.cfip_tester.stop()
+        return {"ok": True, "message": "已请求停止，等当前批次测完即退出"}
+
+    def cfip_poll(self):
+        return self.cfip_tester.snapshot()
+
+    def cfip_pick_file(self):
+        path = cfipmod.pick_ip_file()
+        return {"ok": True, "path": path, "message": ""}
 
     # ---------------- 导出 / 打开 ----------------
     def export_pac(self):
