@@ -134,6 +134,19 @@ Windows 的「系统代理」只认 HTTP 代理，不认 SOCKS；而 `socks=host
 
 测速为直连、不经过上游代理；如果挂在代理环境下测出的延迟异常低，先关掉代理再测。
 
+### 设置本地 Hosts
+
+参照 [cfst_hosts.bat](https://github.com/XIU2/CloudflareSpeedTest) 的做法，页面提供「设置本地 Hosts」：
+默认把**最佳 IP** 写入系统 hosts（`C:\Windows\System32\drivers\etc\hosts`），
+绑定的**域名取自「可用性检查网址」的主机名**（例如填 `https://www.ehadoop.bond` 就绑定 `www.ehadoop.bond`）；
+也可以点结果表里任意一行的「设为 Hosts」改用该 IP。当前已生效的 IP 会标记为「已写入」。
+
+- 只替换目标域名的映射，同一域名的旧记录（含重复行、多别名行里的该域名）会被清理，其它 hosts 行原样保留；
+- 写入前把原 hosts 备份到 `%APPDATA%\SocksGateway\hosts-backups\hosts_backup_*.bin`；
+- 兼容 UTF-8 / UTF-8 BOM / UTF-16 LE/BE / ANSI 编码，统一写回 UTF-8 无 BOM + CRLF；
+- 写完后校验并执行 `ipconfig /flushdns`；
+- 修改 hosts 需要管理员权限：程序已是管理员就直接写入，否则弹出 UAC 提权子进程完成写入。
+
 ## 它到底改了什么
 
 接管走 `InternetSetOption(INTERNET_OPTION_PER_CONNECTION_OPTION)`，由 Windows 一次性同步
@@ -200,6 +213,7 @@ core/gateway.py        HTTP 代理前端：CONNECT 隧道、HTTP 转发、路由
 core/rules.py          不代理列表、通配符/正则规则、gfwlist 解析
 core/rulesync.py       规则列表自动更新：到期判定（纯函数，可单测）
 core/cfip.py           优选节点测速：网段采样、TCP 延迟、下载测速（纯函数可单测）
+core/hosts.py          本地 hosts 读写：域名提取、映射替换、备份、刷新 DNS（纯函数可单测）
 core/launcher.py       执行用户指定的 .bat 启动上游代理服务
 core/sysproxy.py       WinINET 代理接管与还原、WinHTTP、用户环境变量
 core/pac.py            PAC 生成

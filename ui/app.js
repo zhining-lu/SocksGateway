@@ -230,6 +230,8 @@
 
   /* ---------------- 优选节点 ---------------- */
   let cfipStage = "idle";        // idle | latency | speed | check | done | error
+  let cfipRows = [];             // 最近一次渲染的结果行
+  let cfipHosts = { domain: "", ip: "" };   // 当前 hosts 绑定状态
   const CFIP_STAGE_TEXT = {
     latency: "延迟测速中", speed: "下载测速中",
     check: "可用性检查中", done: "测速完成", error: "测速失败",
@@ -257,10 +259,11 @@
   }
 
   function renderCfipResults(rows) {
+    cfipRows = rows || [];
     const body = $("#cfip-result-body");
     $("#cfip-result-count").textContent = rows.length ? `共 ${rows.length} 个` : "—";
     if (!rows.length) {
-      body.innerHTML = `<tr class="empty"><td colspan="7">尚未测速</td></tr>`;
+      body.innerHTML = `<tr class="empty"><td colspan="8">尚未测速</td></tr>`;
       return;
     }
     const best = rows[0].ip;
@@ -275,6 +278,10 @@
       const speed = r.speed
         ? `<span${stab}>${r.speed} MB/s</span>`
         : (r.speed_note ? `<span title="下载测速失败">${esc(r.speed_note)}</span>` : "—");
+      const bound = cfipHosts.ip && r.ip === cfipHosts.ip;
+      const hostAction = bound
+        ? `<span class="tag ok" title="当前 hosts 已指向该 IP">已写入</span>`
+        : `<button class="btn small" data-cfip-hosts="${esc(r.ip)}" title="将 ${esc(cfipHosts.domain || "可用性检查网址的域名")} 指向该 IP">设为 Hosts</button>`;
       return `
       <tr>
         <td class="num">${i + 1}</td>
@@ -284,12 +291,33 @@
         <td class="num">${r.jitter != null ? r.jitter + " ms" : "—"}</td>
         <td class="num">${speed}</td>
         <td>${avail}</td>
+        <td>${hostAction}</td>
       </tr>`;
     }).join("");
   }
 
+  function setCfipHosts(h) {
+    if (!h) return;
+    const changed = h.domain !== cfipHosts.domain || h.ip !== cfipHosts.ip;
+    cfipHosts = { domain: h.domain || "", ip: h.ip || "" };
+    const el = $("#cfip-hosts");
+    if (el) {
+      if (!cfipHosts.domain) el.textContent = "需填写可用性检查网址";
+      else if (cfipHosts.ip) el.textContent = `${cfipHosts.domain} → ${cfipHosts.ip}`;
+      else el.textContent = `${cfipHosts.domain}（未设置）`;
+    }
+    const btn = $("#btn-cfip-hosts");
+    if (btn) {
+      btn.title = cfipHosts.domain
+        ? `默认将最佳 IP 写入 hosts（${cfipHosts.domain}）`
+        : "请先在「可用性检查网址」填写域名";
+    }
+    if (changed && cfipRows.length) renderCfipResults(cfipRows);
+  }
+
   function applyCfipState(st) {
     if (!st) return;
+    if (st.hosts) setCfipHosts(st.hosts);
     cfipStage = st.stage || "idle";
     const active = cfipStage === "latency" || cfipStage === "speed"
       || cfipStage === "check";
@@ -329,6 +357,25 @@
       }
     }
     return ["latency", "speed", "check"].includes(cfipStage);
+  }
+
+  async function applyCfipHosts(ip, btn) {
+    const label = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "写入中…"; }
+    try {
+      // 先把界面上的「可用性检查网址」等配置落盘，后端写 hosts 时读到的才是最新域名
+      const saved = await saveCfgNow();
+      if (!saved.ok) return;
+      const r = await call("cfip_apply_hosts", ip || "");
+      toast(r.message || (r.ok ? "hosts 已更新" : "写入 hosts 失败"), r.ok ? "ok" : "err");
+      if (r.hosts) setCfipHosts(r.hosts);
+      if (r.ok) renderCfipResults(cfipRows);
+    } finally {
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
   }
 
   function bindCfip() {
@@ -372,8 +419,18 @@
     $("#f-cfip-url").addEventListener("change", (e) => {
       C.cfip.speed_url = e.target.value.trim(); saveCfg(true);
     });
-    $("#f-cfip-testurl").addEventListener("change", (e) => {
-      C.cfip.test_url = e.target.value.trim(); saveCfg(true);
+    $("#f-cfip-testurl").addEventListener("change", async (e) => {
+      C.cfip.test_url = e.target.value.trim();
+      await saveCfgNow();
+      pollCfipOnce().catch(() => {});   // 刷新 hosts 域名/当前绑定显示
+    });
+    $("#btn-cfip-hosts").addEventListener("click", (e) => {
+      applyCfipHosts("", e.currentTarget);
+    });
+    $("#cfip-result-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-cfip-hosts]");
+      if (!btn) return;
+      applyCfipHosts(btn.dataset.cfipHosts, btn);
     });
     $("#btn-cfip-start").addEventListener("click", async (e) => {
       const btn = e.target;
@@ -559,6 +616,13 @@
       if (!r.ok) toast(r.message || "保存失败", "err");
       else if (!silent) toast(r.message || "已保存", "ok");
     }, 260);
+  }
+
+  async function saveCfgNow() {
+    clearTimeout(saveTimer);
+    const r = await call("save_config", JSON.parse(JSON.stringify(C)));
+    if (!r.ok) toast(r.message || "保存失败", "err");
+    return r;
   }
 
   /* ---------------- 事件绑定 ---------------- */

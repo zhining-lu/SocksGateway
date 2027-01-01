@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,6 +26,7 @@ from core import __version__ as APP_VERSION  # noqa: E402
 from core import cfip as cfipmod  # noqa: E402
 from core import config as cfgmod  # noqa: E402
 from core import gateway as gwmod  # noqa: E402
+from core import hosts as hostsmod  # noqa: E402
 from core import launcher as launchermod  # noqa: E402
 from core import pac as pacmod  # noqa: E402
 from core import rules as rulemod  # noqa: E402
@@ -53,6 +55,32 @@ def log_event(msg: str) -> None:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     except Exception:
         pass
+
+
+def _hosts_backup_dir() -> str:
+    return os.path.join(cfgmod.config_dir(), "hosts-backups")
+
+
+def _apply_hosts_helper(ip: str, domain: str, result_path: str) -> int:
+    """提权子进程入口：以管理员身份写 hosts，把结果 JSON 写到 result_path。
+
+    由 --apply-hosts 参数触发，不启动网关/界面/单实例检查。
+    """
+    payload: dict = {"ok": False, "message": "写入 hosts 失败"}
+    try:
+        res = hostsmod.apply_hosts(ip, domain, backup_dir=_hosts_backup_dir())
+        payload = {
+            "ok": True, **res,
+            "message": f"已将 {res['domain']} 指向 {res['ip']}（hosts 已更新，DNS 缓存已刷新）",
+        }
+    except Exception as e:  # noqa: BLE001
+        payload = {"ok": False, "message": f"写入 hosts 失败：{e}"}
+    try:
+        with open(result_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except OSError:
+        pass
+    return 0 if payload.get("ok") else 1
 
 
 class Core:
@@ -486,11 +514,117 @@ class Api:
         return {"ok": True, "message": "已请求停止，等当前批次测完即退出"}
 
     def cfip_poll(self):
-        return self.cfip_tester.snapshot()
+        snap = self.cfip_tester.snapshot()
+        snap["hosts"] = self._cfip_hosts_info()
+        return snap
 
     def cfip_pick_file(self):
         path = cfipmod.pick_ip_file()
         return {"ok": True, "path": path, "message": ""}
+
+    def _cfip_hosts_info(self):
+        """当前 hosts 绑定状态：域名取自可用性检查网址，IP 从 hosts 文件实时读取。"""
+        conf = self.cfg.get("cfip") or {}
+        domain = hostsmod.domain_from_url(conf.get("test_url") or "")
+        ip = hostsmod.current_ip(domain) if domain else ""
+        return {"domain": domain, "ip": ip, "admin": sysproxy.is_admin()}
+
+    def _run_elevated_hosts(self, ip: str, domain: str):
+        """非管理员时通过 UAC 以管理员身份启动自身子进程写 hosts，并等待结果。"""
+        import ctypes
+        from ctypes import wintypes
+
+        result_path = os.path.join(
+            tempfile.gettempdir(), f"sg_hosts_{os.getpid()}_{int(time.time() * 1000)}.json")
+        exe = sys.executable
+        if getattr(sys, "frozen", False):
+            args = ["--apply-hosts", ip, domain, result_path]
+        else:
+            if exe.lower().endswith("python.exe"):
+                pyw = exe[:-len("python.exe")] + "pythonw.exe"
+                if os.path.exists(pyw):
+                    exe = pyw          # 避免提权子进程闪黑框
+            script = os.path.abspath(sys.argv[0]) if (
+                sys.argv and sys.argv[0].lower().endswith((".py", ".pyw"))) else os.path.abspath(__file__)
+            args = [script, "--apply-hosts", ip, domain, result_path]
+        params = subprocess.list2cmdline(args)
+
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+            wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        ret = shell32.ShellExecuteW(None, "runas", exe, params, None, 0)
+        if not ret or ret <= 32:
+            return {"ok": False, "message": "写入 hosts 需要管理员权限，已取消授权或 UAC 被拒绝"}
+
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if os.path.exists(result_path):
+                try:
+                    with open(result_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except (OSError, ValueError):
+                    data = {"ok": False, "message": "读取管理员写入结果失败"}
+                try:
+                    os.remove(result_path)
+                except OSError:
+                    pass
+                return data
+            time.sleep(0.1)
+        return {"ok": False, "message": "等待管理员写入 hosts 超时"}
+
+    def cfip_apply_hosts(self, ip: str = ""):
+        """把测速结果里的 IP（默认最佳 IP）写入 hosts，域名取自可用性检查网址。"""
+        conf = cfipmod.normalize_conf(self.cfg.get("cfip") or {})
+        domain = hostsmod.domain_from_url(conf.get("test_url") or "")
+        if not domain:
+            return {"ok": False,
+                    "message": "请先在「可用性检查网址」填写一个有效域名（如 https://www.example.com），hosts 域名取自该网址",
+                    "hosts": self._cfip_hosts_info()}
+        results = conf.get("last_results") or []
+        best = str(conf.get("best_ip") or "").strip()
+        if not best and results:
+            best = str(results[0].get("ip") or "")
+        chosen = str(ip or "").strip() or best
+        if not chosen:
+            return {"ok": False, "message": "还没有测速结果，请先开始测速",
+                    "hosts": self._cfip_hosts_info()}
+        valid = {str(r.get("ip")) for r in results if isinstance(r, dict) and r.get("ip")}
+        if best:
+            valid.add(best)
+        if chosen not in valid:
+            return {"ok": False, "message": f"{chosen} 不在当前测速结果中",
+                    "hosts": self._cfip_hosts_info()}
+        try:
+            ip_n = hostsmod.normalize_ip(chosen)
+        except ValueError:
+            return {"ok": False, "message": f"{chosen} 不是合法 IPv4 地址",
+                    "hosts": self._cfip_hosts_info()}
+
+        try:
+            if sysproxy.is_admin():
+                res = {"ok": True, **hostsmod.apply_hosts(
+                    ip_n, domain, backup_dir=_hosts_backup_dir())}
+            else:
+                res = self._run_elevated_hosts(ip_n, domain)
+        except Exception as e:  # noqa: BLE001
+            log_event(f"写入 hosts 失败：{e}")
+            return {"ok": False, "message": f"写入 hosts 失败：{e}",
+                    "hosts": self._cfip_hosts_info()}
+
+        if not res.get("ok"):
+            msg = res.get("message") or "写入 hosts 失败"
+            log_event(f"写入 hosts 失败：{msg}")
+            return {"ok": False, "message": msg, "hosts": self._cfip_hosts_info()}
+
+        msg = f"已将 {res['domain']} 指向 {res['ip']}（hosts 已更新，DNS 缓存已刷新）"
+        if res.get("backup"):
+            msg += "，原 hosts 已备份"
+        log_event(f"hosts 已更新：{res['domain']} -> {res['ip']}")
+        return {"ok": True, "message": msg, "ip": res["ip"], "domain": res["domain"],
+                "backup": res.get("backup", ""), "hosts": self._cfip_hosts_info()}
 
     # ---------------- 导出 / 打开 ----------------
     def export_pac(self):
@@ -663,6 +797,13 @@ def _run_webview(window, api, cfg, core, fallback_url: str):
 
 
 def main():
+    # 提权子进程模式：以管理员身份写 hosts 后立即退出（不启动网关/界面）
+    if "--apply-hosts" in sys.argv:
+        i = sys.argv.index("--apply-hosts")
+        rest = sys.argv[i + 1:]
+        if len(rest) >= 3:
+            sys.exit(_apply_hosts_helper(rest[0], rest[1], rest[2]))
+        sys.exit(2)
     cfg = cfgmod.load()
     core = Core(cfg)
     api = Api(core)

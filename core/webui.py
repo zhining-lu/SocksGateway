@@ -18,7 +18,7 @@ ALLOWED = {
     "export_env_script", "open_folder", "set_winhttp", "set_user_env",
     "set_autostart", "quit_app", "log_js",
     "pick_bat_file", "start_upstream", "script_output",
-    "cfip_start", "cfip_stop", "cfip_poll", "cfip_pick_file",
+    "cfip_start", "cfip_stop", "cfip_poll", "cfip_pick_file", "cfip_apply_hosts",
 }
 
 CTYPES = {
